@@ -213,6 +213,47 @@ test('buys on >= 0.1 SOL, sells proportionally, and persists state.json + lesson
   assert.equal(lessons.lessons[0].outcome, 'WIN');
 });
 
+test('does not sell positions opened in another mode', async () => {
+  const dir = makeTempDir();
+  const dryEngine = makeEngine(dir).engine;
+  const buy = await dryEngine.handleTradeEvent(makeBuyEvent());
+  assert.equal(buy.action, 'BUY');
+
+  let sellCalled = false;
+  const liveEngine = makeEngine(dir, {
+    copyConfig: { mode: 'live' },
+    executeSellFn: async ({ tokenAmount, tokenMint }) => {
+      sellCalled = true;
+      return {
+        ok: true,
+        simulated: false,
+        txSignature: `live-sell-${tokenMint.slice(0, 6)}`,
+        tokensSold: tokenAmount,
+        solReceived: 0.2,
+        feeSol: 0.000005,
+      };
+    },
+  }).engine;
+
+  const sell = await liveEngine.handleTradeEvent({
+    type: 'SELL',
+    tokenMint: buy.position.tokenMint,
+    tokenSymbol: 'TRENCH',
+    soldPercent: 100,
+    soldAll: true,
+    wallet: 'Wallet1111111111111111111111111111111111111',
+    walletName: 'Whale 1',
+    signature: 'sig-live-sell',
+    timestamp: Date.now(),
+  });
+
+  assert.equal(sell.action, 'SKIP');
+  assert.equal(sell.reason, 'mode_mismatch');
+  assert.equal(sellCalled, false);
+  assert.equal(liveEngine.getStatusSummary().openCount, 0);
+  assert.equal(dryEngine.getStatusSummary().openCount, 1);
+});
+
 test('sends morning PnL report at 08:10 WIB and skips before 08:10', async () => {
   const dir = makeTempDir();
   const { engine, notifications } = makeEngine(dir);

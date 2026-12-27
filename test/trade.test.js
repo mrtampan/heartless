@@ -35,6 +35,28 @@ test('detects partial and full sells with percentage of pre-trade balance', () =
   assert.equal(full.soldAll, true);
 });
 
+test('combines native SOL and wrapped SOL deltas', () => {
+  const tx = {
+    transaction: { message: { accountKeys: [wallet] } },
+    meta: {
+      fee: 5000,
+      preBalances: [5_000_000_000],
+      postBalances: [4_000_000_000],
+      preTokenBalances: [
+        { owner: wallet, mint: config.solMint, uiTokenAmount: { amount: '1000000000', decimals: 9 } },
+        { owner: wallet, mint: token, uiTokenAmount: { amount: '0', decimals: 6 } },
+      ],
+      postTokenBalances: [
+        { owner: wallet, mint: config.solMint, uiTokenAmount: { amount: '500000000', decimals: 9 } },
+        { owner: wallet, mint: token, uiTokenAmount: { amount: '25000000', decimals: 6 } },
+      ],
+    },
+  };
+  const trades = identifyTrades(tx, wallet, 100);
+  assert.equal(trades.length, 1);
+  assert.equal(trades[0].quoteAmount, 1.499995);
+});
+
 test('formats an English trade alert and reports full exit status', () => {
   const message = formatTradeEvent({ type: 'SELL', tokenMint: token, tokenSymbol: 'TEST', tokenAmount: 25, quoteAmount: 1, quoteSymbol: 'SOL', soldPercent: 100, soldAll: true, wallet, walletName: 'Test Wallet', signature: 'signature', datetime: 'Dec 1, 2026, 12:00 PM UTC' });
   assert.match(message, /SELL TEST/);

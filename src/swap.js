@@ -2,6 +2,7 @@ import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { config } from './config.js';
 import { rawToUi } from './price.js';
+import { walletTokenDeltas } from './trade.js';
 
 const JUP_SWAP_BASE = 'https://api.jup.ag/swap/v1';
 
@@ -76,6 +77,7 @@ export async function executeJupiterSwap({ connection, keypair, quoteResponse })
   const { swapTransaction } = await res.json();
   if (!swapTransaction) throw new Error('Missing swapTransaction from Jupiter');
 
+  const latest = await connection.getLatestBlockhash('confirmed');
   const tx = VersionedTransaction.deserialize(Buffer.from(swapTransaction, 'base64'));
   tx.sign([keypair]);
 
@@ -84,7 +86,6 @@ export async function executeJupiterSwap({ connection, keypair, quoteResponse })
     maxRetries: 3,
   });
 
-  const latest = await connection.getLatestBlockhash('confirmed');
   const confirmation = await connection.confirmTransaction(
     { signature, blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight },
     'confirmed',
@@ -93,6 +94,18 @@ export async function executeJupiterSwap({ connection, keypair, quoteResponse })
     throw new Error(`Swap tx failed on-chain: ${JSON.stringify(confirmation.value.err)}`);
   }
   return signature;
+}
+
+async function readWalletDeltas(connection, signature, wallet) {
+  try {
+    const tx = await connection.getTransaction(signature, {
+      commitment: 'confirmed',
+      maxSupportedTransactionVersion: 1,
+    });
+    return tx ? walletTokenDeltas(tx, wallet) : null;
+  } catch {
+    return null;
+  }
 }
 
 export async function executeBuySwap({
@@ -150,7 +163,12 @@ export async function executeBuySwap({
     slippageBps,
   });
   const txSignature = await executeJupiterSwap({ connection, keypair, quoteResponse: quote });
-  const tokensReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), decimals) : 0;
+  let tokensReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), decimals) : 0;
+  const deltas = await readWalletDeltas(connection, txSignature, keypair.publicKey.toBase58());
+  const tokenDelta = deltas?.get(tokenMint);
+  if (tokenDelta && tokenDelta.delta > 0n) {
+    tokensReceived = rawToUi(tokenDelta.delta, tokenDelta.decimals ?? decimals);
+  }
 
   return {
     ok: true,
@@ -216,7 +234,12 @@ export async function executeSellSwap({
     slippageBps,
   });
   const txSignature = await executeJupiterSwap({ connection, keypair, quoteResponse: quote });
-  const solReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), 9) : 0;
+  let solReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), 9) : 0;
+  const deltas = await readWalletDeltas(connection, txSignature, keypair.publicKey.toBase58());
+  const solDelta = deltas?.get(config.solMint);
+  if (solDelta && solDelta.delta > 0n) {
+    solReceived = rawToUi(solDelta.delta, 9);
+  }
 
   return {
     ok: true,

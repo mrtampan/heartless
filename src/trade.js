@@ -42,9 +42,12 @@ export function walletTokenDeltas(tx, wallet) {
   const beforeSol = keyIndex >= 0 ? BigInt(tx.meta.preBalances[keyIndex]) : 0n;
   const afterSol = keyIndex >= 0 ? BigInt(tx.meta.postBalances[keyIndex]) + (keyIndex === 0 ? BigInt(tx.meta.fee || 0) : 0n) : 0n;
   const wrappedSol = balances.get(config.solMint);
-  if (!wrappedSol || wrappedSol.delta === 0n) {
-    balances.set(config.solMint, { before: beforeSol, after: afterSol, delta: solDelta, decimals: 9 });
-  }
+  balances.set(config.solMint, {
+    before: beforeSol + (wrappedSol?.before ?? 0n),
+    after: afterSol + (wrappedSol?.after ?? 0n),
+    delta: solDelta + (wrappedSol?.delta ?? 0n),
+    decimals: 9,
+  });
   return balances;
 }
 

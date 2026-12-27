@@ -124,7 +124,9 @@ export class CopytradeEngine {
       return { action: 'SKIP', reason: 'already_in_position' };
     }
 
-    const openCount = Object.keys(cs.openPositions).length;
+    const openCount = Object.values(cs.openPositions)
+      .filter(position => position.mode === this.copyConfig.mode)
+      .length;
     if (openCount >= this.copyConfig.maxPosition) {
       console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: maxPosition (${openCount}/${this.copyConfig.maxPosition})`);
       return { action: 'SKIP', reason: 'max_position_reached' };
@@ -264,6 +266,10 @@ export class CopytradeEngine {
     const position = cs.openPositions[event.tokenMint];
     if (!position) {
       return { action: 'SKIP', reason: 'no_open_position' };
+    }
+    if (position.mode !== this.copyConfig.mode) {
+      console.log(`[copytrade] SKIP SELL ${position.symbol || short(event.tokenMint)}: position mode ${position.mode || 'unknown'} != ${this.copyConfig.mode}`);
+      return { action: 'SKIP', reason: 'mode_mismatch' };
     }
 
     const rawPct = event.soldAll || (event.soldPercent != null && event.soldPercent >= 99.5)
@@ -434,12 +440,12 @@ export class CopytradeEngine {
 
   formatMorningPnlReport({ date, from, until }, solUsd = 0) {
     const cs = this.copyState;
-    const dayTrades = (cs.trades || []).filter(t => t.timestamp >= from && t.timestamp < until);
+    const dayTrades = (cs.trades || []).filter(t => t.mode === this.copyConfig.mode && t.timestamp >= from && t.timestamp < until);
     const buys = dayTrades.filter(t => t.type === 'BUY');
     const sells = dayTrades.filter(t => t.type === 'SELL');
     const fullExits = sells.filter(t => t.closed);
 
-    const dayClosed = (cs.closedPositions || []).filter(p => p.closedAtMs >= from && p.closedAtMs < until);
+    const dayClosed = (cs.closedPositions || []).filter(p => p.mode === this.copyConfig.mode && p.closedAtMs >= from && p.closedAtMs < until);
     const wins = dayClosed.filter(p => p.realizedPnlSol > 0.000001);
     const losses = dayClosed.filter(p => p.realizedPnlSol < -0.000001);
     const winRate = dayClosed.length ? ((wins.length / dayClosed.length) * 100).toFixed(1) : '0.0';
@@ -450,7 +456,7 @@ export class CopytradeEngine {
     const closedCostBasis = dayClosed.reduce((sum, p) => sum + (p.entrySol || 0), 0);
     const realizedPnlPct = closedCostBasis > 0 ? ((realizedPnlSol / closedCostBasis) * 100).toFixed(2) : '0.00';
 
-    const openList = Object.values(cs.openPositions || {});
+    const openList = Object.values(cs.openPositions || {}).filter(p => p.mode === this.copyConfig.mode);
     const openCostSol = openList.reduce((sum, p) => sum + (p.entrySol || 0), 0);
 
     const sortedClosed = [...dayClosed].sort((a, b) => (b.realizedPnlSol || 0) - (a.realizedPnlSol || 0));
@@ -515,15 +521,16 @@ export class CopytradeEngine {
 
   getStatusSummary() {
     const cs = this.copyState;
-    const open = Object.values(cs.openPositions || {});
-    const closed = cs.closedPositions || [];
+    const open = Object.values(cs.openPositions || {}).filter(p => p.mode === this.copyConfig.mode);
+    const closed = (cs.closedPositions || []).filter(p => p.mode === this.copyConfig.mode);
+    const trades = (cs.trades || []).filter(t => t.mode === this.copyConfig.mode);
     const totalPnl = closed.reduce((sum, p) => sum + (p.realizedPnlSol || 0), 0);
     return {
       mode: this.copyConfig.mode,
       maxPosition: this.copyConfig.maxPosition,
       openCount: open.length,
       closedCount: closed.length,
-      totalTrades: (cs.trades || []).length,
+      totalTrades: trades.length,
       totalRealizedPnlSol: Number(totalPnl.toFixed(6)),
       dryrunSolBalance: this.copyConfig.mode === 'dryrun' ? cs.dryrunSolBalance : null,
       openPositions: open,
