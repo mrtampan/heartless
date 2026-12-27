@@ -6,6 +6,10 @@ import { solPriceUsd, tokenMeta, tokenLabel } from './price.js';
 import { notifyTrade, sendHtml, setBalanceConnection } from './telegram.js';
 import { loadState, saveState, buildPositions, briefingDay, formatBriefings } from './monitoring.js';
 
+const RPC_HEALTH_INTERVAL_MS = 30_000;
+const RPC_HEALTH_TIMEOUT_MS = 5_000;
+const PRIMARY_RECOVERY_CHECKS = 2;
+
 export class TradeTracker {
   constructor(options = {}) {
     this.copytrade = options.copytrade || null;
@@ -22,6 +26,8 @@ export class TradeTracker {
     this.running = false;
     this.rpcUrls = [...new Set([config.rpcUrl, config.fallbackRpcUrl].filter(Boolean))];
     this.rpcIndex = 0;
+    this.checkingRpcHealth = false;
+    this.primaryHealthyChecks = 0;
     this.conn = this.createConnection();
     setBalanceConnection(this.conn);
     if (this.copytrade) {
@@ -35,9 +41,9 @@ export class TradeTracker {
     this.stats = { txs: 0, buys: 0, sells: 0, errors: 0, skipped: 0 };
   }
 
-  createConnection() {
-    const rpcUrl = this.rpcUrls[this.rpcIndex];
-    const wsUrl = this.rpcIndex === 0 ? config.wsUrl : config.fallbackWsUrl;
+  createConnection(index = this.rpcIndex) {
+    const rpcUrl = this.rpcUrls[index];
+    const wsUrl = index === 0 ? config.wsUrl : config.fallbackWsUrl;
     return new Connection(rpcUrl, {
       commitment: 'confirmed',
       ...(wsUrl ? { wsEndpoint: wsUrl } : {}),
@@ -45,17 +51,77 @@ export class TradeTracker {
     });
   }
 
-  async failover(error) {
-    if (this.rpcUrls.length < 2 || this.rpcIndex !== 0) return false;
-    console.warn(`[rpc] Primary RPC failed: ${error.message}. Switching to ${this.rpcUrls[1]}`);
-    for (const id of this.subs.values()) await this.conn.removeOnLogsListener(id).catch(() => {});
-    this.subs.clear();
-    this.rpcIndex = 1;
-    this.conn = this.createConnection();
+  async removeSubscriptions(connection, subscriptions) {
+    await Promise.all([...subscriptions.values()].map(id => connection.removeOnLogsListener(id).catch(() => {})));
+  }
+
+  switchRpc(index) {
+    const previousConnection = this.conn;
+    const previousSubscriptions = this.subs;
+    const nextSubscriptions = new Map();
+    let nextConnection;
+    try {
+      nextConnection = this.createConnection(index);
+      for (const wallet of this.wallets) this.subscribe(wallet, nextConnection, nextSubscriptions);
+    } catch (error) {
+      void this.removeSubscriptions(nextConnection, nextSubscriptions);
+      console.warn(`[rpc] Could not switch RPC: ${error.message}`);
+      return false;
+    }
+
+    this.conn = nextConnection;
+    this.subs = nextSubscriptions;
+    this.rpcIndex = index;
+    this.primaryHealthyChecks = 0;
     setBalanceConnection(this.conn);
     if (this.copytrade) this.copytrade.setConnection(this.conn);
-    for (const wallet of this.wallets) this.subscribe(wallet);
+    void this.removeSubscriptions(previousConnection, previousSubscriptions);
     return true;
+  }
+
+  failover(error, connection) {
+    if (!this.running || this.rpcUrls.length < 2 || this.rpcIndex !== 0 || connection !== this.conn) {
+      return false;
+    }
+    if (!this.switchRpc(1)) return false;
+    console.warn(`[rpc] Primary RPC failed: ${error.message}. Using fallback RPC.`);
+    return true;
+  }
+
+  async probePrimaryRpc() {
+    const response = await fetch(this.rpcUrls[0], {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'getSlot', params: [{ commitment: 'confirmed' }] }),
+      signal: AbortSignal.timeout(RPC_HEALTH_TIMEOUT_MS),
+    });
+    if (!response.ok) throw new Error(`Health probe returned HTTP ${response.status}`);
+
+    const { error, result } = await response.json();
+    if (error || !Number.isSafeInteger(result) || result < 0) {
+      throw new Error(error?.message || 'Health probe returned an invalid slot');
+    }
+  }
+
+  async checkRpcHealth() {
+    if (!this.running || this.rpcUrls.length < 2 || this.checkingRpcHealth) return;
+    this.checkingRpcHealth = true;
+    const connection = this.conn;
+    try {
+      await this.probePrimaryRpc();
+      if (!this.running || connection !== this.conn || this.rpcIndex === 0) return;
+
+      this.primaryHealthyChecks++;
+      if (this.primaryHealthyChecks >= PRIMARY_RECOVERY_CHECKS && this.switchRpc(0)) {
+        console.log('[rpc] Primary RPC recovered. Switched back to primary RPC.');
+      }
+    } catch (error) {
+      if (!this.running || connection !== this.conn) return;
+      this.primaryHealthyChecks = 0;
+      this.failover(error, connection);
+    } finally {
+      this.checkingRpcHealth = false;
+    }
   }
 
   get wallets() {
@@ -125,32 +191,38 @@ export class TradeTracker {
   }
 
   async start() {
-    this.running = true;
     const wallets = this.wallets;
     if (!wallets.length) throw new Error('Belum ada wallet. Tambahkan dulu: node src/cli.js add <address> <nama>');
+    this.running = true;
     console.log(`[tracker] monitoring ${wallets.length} wallets via ${this.rpcUrls[this.rpcIndex]}`);
     for (const w of wallets) this.subscribe(w);
     this.timer = setInterval(() => this.drain(), 1500);
     this.reconcileTimer = setInterval(() => this.reconcile(), 90_000);
+    this.rpcHealthTimer = setInterval(() => void this.checkRpcHealth(), RPC_HEALTH_INTERVAL_MS);
+    void this.checkRpcHealth();
     await this.backfill();
+    if (!this.running) return;
     this.briefingTimer = setInterval(() => void this.sendMorningBriefing(), 60_000);
   }
 
-  subscribe(w) {
-    if (this.subs.has(w.address)) return;
-    const id = this.conn.onLogs(new PublicKey(w.address), (event) => {
+  subscribe(w, connection = this.conn, subscriptions = this.subs) {
+    if (subscriptions.has(w.address)) return;
+    const id = connection.onLogs(new PublicKey(w.address), (event) => {
       if (event.err) return;
       this.enqueue(w.address, event.signature);
     }, 'confirmed');
-    this.subs.set(w.address, id);
+    subscriptions.set(w.address, id);
   }
 
   // Tangkap tx yang terlewat saat downtime/WS putus.
   async backfill() {
     const since = Date.now() - config.backfillMinutes * 60_000;
+    const connection = this.conn;
     for (const w of this.wallets) {
+      if (!this.running || connection !== this.conn) return;
       try {
-        const sigs = await this.conn.getSignaturesForAddress(new PublicKey(w.address), { limit: 30 }, 'confirmed');
+        const sigs = await connection.getSignaturesForAddress(new PublicKey(w.address), { limit: 30 }, 'confirmed');
+        if (!this.running || connection !== this.conn) return;
         for (const s of sigs.reverse()) {
           if (!s.blockTime || s.blockTime * 1000 < since) continue;
           if (s.err) continue;
@@ -163,13 +235,17 @@ export class TradeTracker {
   }
 
   async reconcile() {
+    if (!this.running) return;
     const current = new Set(this.wallets.map(w => w.address));
-    for (const [addr, id] of [...this.subs]) {
+    const subscriptions = this.subs;
+    const removed = new Map();
+    for (const [addr, id] of subscriptions) {
       if (current.has(addr)) continue;
-      await this.conn.removeOnLogsListener(id).catch(() => {});
-      this.subs.delete(addr);
+      subscriptions.delete(addr);
+      removed.set(addr, id);
       console.log(`[tracker] stop memantau ${addr.slice(0, 8)}`);
     }
+    void this.removeSubscriptions(this.conn, removed);
     for (const w of this.wallets) this.subscribe(w);
     await this.backfill();
   }
@@ -189,11 +265,12 @@ export class TradeTracker {
         }
         processed++;
         let events;
+        const connection = this.conn;
         try {
-          events = await this.readTrades(item);
+          events = await this.readTrades(item, connection);
         } catch (error) {
           this.stats.errors++;
-          const switched = await this.failover(error);
+          const switched = connection !== this.conn;
           item.attempts = (item.attempts ?? 0) + 1;
           if (item.attempts < 3) {
             item.retryAt = Date.now() + (switched ? 0 : 5000 * item.attempts);
@@ -218,11 +295,17 @@ export class TradeTracker {
     }
   }
 
-  async readTrades({ wallet, signature }) {
-    const tx = await this.conn.getTransaction(signature, {
-      commitment: 'confirmed',
-      maxSupportedTransactionVersion: 1,
-    });
+  async readTrades({ wallet, signature }, connection = this.conn) {
+    let tx;
+    try {
+      tx = await connection.getTransaction(signature, {
+        commitment: 'confirmed',
+        maxSupportedTransactionVersion: 1,
+      });
+    } catch (error) {
+      this.failover(error, connection);
+      throw error;
+    }
     if (!tx) throw new Error('Transaction unavailable');
     this.stats.txs++;
     if (!tx.meta || tx.meta.err || !tx.meta.preTokenBalances || !tx.meta.postTokenBalances) return [];
@@ -272,9 +355,9 @@ export class TradeTracker {
     clearInterval(this.timer);
     clearInterval(this.reconcileTimer);
     clearInterval(this.briefingTimer);
-    for (const id of this.subs.values()) {
-      await this.conn.removeOnLogsListener(id).catch(() => {});
-    }
-    this.subs.clear();
+    clearInterval(this.rpcHealthTimer);
+    const subscriptions = this.subs;
+    this.subs = new Map();
+    await this.removeSubscriptions(this.conn, subscriptions);
   }
 }

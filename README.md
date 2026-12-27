@@ -5,6 +5,7 @@ Monitor tracked Solana wallets from `wallets.json` over WebSocket and automatica
 ## Features
 
 - Real-time on-chain wallet transaction monitoring over WebSocket using balance-delta trade detection (DEX-agnostic).
+- If the primary RPC fails, the tracker switches to the fallback RPC and resubscribes to tracked wallets. It probes the primary HTTP RPC every 30 seconds and switches back after two consecutive successful checks.
 - Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minLiquiditySol`, `minSolToOpen`, and `gasReserve`.
 - Proportional copytrade **SELL** matching the target wallet's sold percentage (`100%` on full exit).
 - Raw tracker notifications are disabled by default — Telegram alerts are sent only on copytrade **BUY** and **SELL**, plus the **08:10 WIB Morning Report PnL**.
