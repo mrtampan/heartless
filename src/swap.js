@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { Keypair, PublicKey, VersionedTransaction } from '@solana/web3.js';
 import bs58 from 'bs58';
 import { config } from './config.js';
@@ -23,17 +24,34 @@ function jupHeaders() {
   return headers;
 }
 
-export async function fetchJupiterQuote({ inputMint, outputMint, amountRaw, slippageBps }) {
+async function fetchJupiter(url, options, timeoutMs, retryTransient) {
+  const fetchOnce = () => fetch(url, { ...options, signal: AbortSignal.timeout(timeoutMs) });
+  if (!retryTransient) return fetchOnce();
+
+  try {
+    const response = await fetchOnce();
+    if (response.status !== 408 && response.status !== 429 && response.status < 500) {
+      return response;
+    }
+    await response.body?.cancel().catch(() => {});
+  } catch (error) {
+    if (!(error instanceof TypeError) && error.name !== 'TimeoutError') throw error;
+  }
+
+  await delay(1000);
+  return fetchOnce();
+}
+
+export async function fetchJupiterQuote({ inputMint, outputMint, amountRaw, slippageBps }, { retryTransient = false } = {}) {
   const params = new URLSearchParams({
     inputMint,
     outputMint,
     amount: String(amountRaw),
     slippageBps: String(slippageBps),
   });
-  const res = await fetch(`${JUP_SWAP_BASE}/quote?${params.toString()}`, {
+  const res = await fetchJupiter(`${JUP_SWAP_BASE}/quote?${params.toString()}`, {
     headers: jupHeaders(),
-    signal: AbortSignal.timeout(10_000),
-  });
+  }, 10_000, retryTransient);
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`Jupiter quote failed (${res.status}): ${text.slice(0, 160)}`);
@@ -57,8 +75,8 @@ export async function getLiveSolBalance(connection, keypair) {
   return lamports / 1e9;
 }
 
-export async function executeJupiterSwap({ connection, keypair, quoteResponse }) {
-  const res = await fetch(`${JUP_SWAP_BASE}/swap`, {
+export async function executeJupiterSwap({ connection, keypair, quoteResponse, retryBuild = false }) {
+  const res = await fetchJupiter(`${JUP_SWAP_BASE}/swap`, {
     method: 'POST',
     headers: jupHeaders(),
     body: JSON.stringify({
@@ -68,8 +86,7 @@ export async function executeJupiterSwap({ connection, keypair, quoteResponse })
       dynamicComputeUnitLimit: true,
       prioritizationFeeLamports: 'auto',
     }),
-    signal: AbortSignal.timeout(15_000),
-  });
+  }, 15_000, retryBuild);
   if (!res.ok) {
     const text = await res.text().catch(() => '');
     throw new Error(`Jupiter swap build failed (${res.status}): ${text.slice(0, 160)}`);
@@ -232,8 +249,13 @@ export async function executeSellSwap({
     outputMint: config.solMint,
     amountRaw: rawAmount.toString(),
     slippageBps,
+  }, { retryTransient: true });
+  const txSignature = await executeJupiterSwap({
+    connection,
+    keypair,
+    quoteResponse: quote,
+    retryBuild: true,
   });
-  const txSignature = await executeJupiterSwap({ connection, keypair, quoteResponse: quote });
   let solReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), 9) : 0;
   const deltas = await readWalletDeltas(connection, txSignature, keypair.publicKey.toBase58());
   const solDelta = deltas?.get(config.solMint);

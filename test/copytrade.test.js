@@ -3,10 +3,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { Keypair, TransactionMessage, VersionedTransaction } from '@solana/web3.js';
 import { CopytradeEngine } from '../src/copytrade.js';
 import { loadState } from '../src/monitoring.js';
 import { loadLessons } from '../src/lessons.js';
 import { config } from '../src/config.js';
+import { executeSellSwap } from '../src/swap.js';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'copytrade-test-'));
@@ -48,6 +50,7 @@ function makeEngine(dir, overrides = {}) {
 
   const engine = new CopytradeEngine({
     copyConfig,
+    keypair: overrides.keypair,
     morningTime: '08:10',
     statePath,
     lessonsPath,
@@ -211,6 +214,84 @@ test('buys on >= 0.1 SOL, sells proportionally, and persists state.json + lesson
   assert.equal(lessons.lessons[0].status, 'CLOSED');
   assert.equal(lessons.lessons[0].exits.length, 2);
   assert.equal(lessons.lessons[0].outcome, 'WIN');
+});
+
+test('live SELL retries temporary Jupiter preparation failures without resending after broadcast', async () => {
+  const keypair = Keypair.generate();
+  const blockhash = Keypair.generate().publicKey.toBase58();
+  const transaction = new VersionedTransaction(new TransactionMessage({
+    payerKey: keypair.publicKey,
+    recentBlockhash: blockhash,
+    instructions: [],
+  }).compileToV0Message());
+  const swapTransaction = Buffer.from(transaction.serialize()).toString('base64');
+
+  const originalFetch = globalThis.fetch;
+  let quoteCalls = 0;
+  let buildCalls = 0;
+  let broadcasts = 0;
+  let confirmError;
+  let quoteStatus = 200;
+  globalThis.fetch = async (url) => {
+    const endpoint = new URL(url).pathname;
+    if (endpoint.endsWith('/quote')) {
+      quoteCalls++;
+      if (quoteCalls === 1) return new Response('temporarily unavailable', { status: 503 });
+      if (quoteStatus !== 200) return new Response('invalid quote', { status: quoteStatus });
+      return new Response(JSON.stringify({ outAmount: '100000000' }));
+    }
+    assert.ok(endpoint.endsWith('/swap'));
+    buildCalls++;
+    if (buildCalls === 1) throw new DOMException('request timed out', 'TimeoutError');
+    return new Response(JSON.stringify({ swapTransaction }));
+  };
+
+  try {
+    const { engine, statePath } = makeEngine(makeTempDir(), {
+      copyConfig: { mode: 'live' },
+      keypair,
+      executeSellFn: executeSellSwap,
+    });
+    engine.setConnection({
+      getBalance: async () => 1e9,
+      getLatestBlockhash: async () => ({ blockhash, lastValidBlockHeight: 100 }),
+      sendRawTransaction: async () => `sell-signature-${++broadcasts}`,
+      confirmTransaction: async () => {
+        if (confirmError) throw confirmError;
+        return { value: { err: null } };
+      },
+      getTransaction: async () => null,
+    });
+    const buy = makeBuyEvent();
+    assert.equal((await engine.handleTradeEvent(buy)).action, 'BUY');
+    const sell = { ...buy, type: 'SELL', signature: 'sig-sell-retry', soldAll: true };
+    assert.equal((await engine.handleTradeEvent(sell)).action, 'SELL');
+    assert.equal(quoteCalls, 2);
+    assert.equal(buildCalls, 2);
+    assert.equal(broadcasts, 1);
+    assert.equal(loadState(statePath).copytrade.closedPositions.length, 1);
+
+    assert.equal((await engine.handleTradeEvent(buy)).action, 'BUY');
+    quoteStatus = 400;
+    await assert.rejects(
+      engine.handleTradeEvent({ ...sell, signature: 'sig-sell-invalid' }),
+      /Jupiter quote failed \(400\)/,
+    );
+    assert.equal(quoteCalls, 3);
+    assert.equal(broadcasts, 1);
+
+    quoteStatus = 200;
+    confirmError = new Error('confirmation timed out');
+    await assert.rejects(
+      engine.handleTradeEvent({ ...sell, signature: 'sig-sell-timeout' }),
+      confirmError,
+    );
+    assert.equal(quoteCalls, 4);
+    assert.equal(buildCalls, 3);
+    assert.equal(broadcasts, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('does not sell positions opened in another mode', async () => {
