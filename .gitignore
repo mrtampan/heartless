@@ -3,8 +3,11 @@ node_modules/
 
 # secrets & data lokal (jangan ikut ter-upload)
 .env
+user-config.json
 state.json
 state.json.tmp
+lesson.json
+lesson.json.tmp
 logs/
 wallets.json
 
