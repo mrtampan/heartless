@@ -9,6 +9,7 @@ import { loadState } from '../src/monitoring.js';
 import { loadLessons } from '../src/lessons.js';
 import { config } from '../src/config.js';
 import { executeSellSwap } from '../src/swap.js';
+import { TradeTracker } from '../src/tracker.js';
 
 function makeTempDir() {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'copytrade-test-'));
@@ -243,7 +244,7 @@ test('live SELL retries temporary Jupiter preparation failures without resending
     assert.ok(endpoint.endsWith('/swap'));
     buildCalls++;
     if (buildCalls === 1) throw new DOMException('request timed out', 'TimeoutError');
-    return new Response(JSON.stringify({ swapTransaction }));
+    return new Response(JSON.stringify({ swapTransaction, lastValidBlockHeight: 100 }));
   };
 
   try {
@@ -254,9 +255,10 @@ test('live SELL retries temporary Jupiter preparation failures without resending
     });
     engine.setConnection({
       getBalance: async () => 1e9,
-      getLatestBlockhash: async () => ({ blockhash, lastValidBlockHeight: 100 }),
       sendRawTransaction: async () => `sell-signature-${++broadcasts}`,
-      confirmTransaction: async () => {
+      confirmTransaction: async (strategy) => {
+        assert.equal(strategy.blockhash, blockhash);
+        assert.equal(strategy.lastValidBlockHeight, 100);
         if (confirmError) throw confirmError;
         return { value: { err: null } };
       },
@@ -289,6 +291,175 @@ test('live SELL retries temporary Jupiter preparation failures without resending
     assert.equal(quoteCalls, 4);
     assert.equal(buildCalls, 3);
     assert.equal(broadcasts, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('pending SELL survives restart, recovers a landed swap and applies it once', async () => {
+  const dir = makeTempDir();
+  const keypair = Keypair.generate();
+  const blockhash = Keypair.generate().publicKey.toBase58();
+  const tx = new VersionedTransaction(new TransactionMessage({
+    payerKey: keypair.publicKey,
+    recentBlockhash: blockhash,
+    instructions: [],
+  }).compileToV0Message());
+  const swapTransaction = Buffer.from(tx.serialize()).toString('base64');
+
+  const originalFetch = globalThis.fetch;
+  const broadcasts = [];
+  let quoteUnavailable = true;
+  let quotes = 0;
+  globalThis.fetch = async (url) => {
+    if (new URL(url).pathname.endsWith('/quote')) {
+      quotes++;
+      if (quoteUnavailable) return new Response('temporary outage', { status: 503 });
+      return new Response(JSON.stringify({ outAmount: '100000000' }));
+    }
+    return new Response(JSON.stringify({ swapTransaction, lastValidBlockHeight: 100 }));
+  };
+
+  const { engine, statePath } = makeEngine(dir, {
+    copyConfig: { mode: 'live' }, keypair, executeSellFn: executeSellSwap,
+  });
+  const event = { ...makeBuyEvent(), type: 'SELL', signature: 'durable-sell', slot: 2, soldAll: true, amountUsd: 1000 };
+  const id = `${event.wallet}:${event.signature}:${event.tokenMint}`;
+
+  function makeTracker(copytrade) {
+    const tracker = new TradeTracker({ copytrade, statePath });
+    tracker.running = true;
+    copytrade.setConnection({
+      getBalance: async () => 1e9,
+      getSlot: async () => 80,
+      sendRawTransaction: async (bytes) => {
+        const persisted = loadState(statePath).pendingSells[id].swap;
+        assert.equal(Buffer.from(bytes).toString('base64'), persisted.transaction);
+        broadcasts.push(persisted.signature);
+      },
+      confirmTransaction: async ({ signature, blockhash: usedBlockhash, lastValidBlockHeight }) => {
+        assert.equal(signature, broadcasts.at(-1));
+        assert.equal(usedBlockhash, blockhash);
+        assert.equal(lastValidBlockHeight, 100);
+        throw new Error('RPC confirmation timed out');
+      },
+      getSignatureStatuses: async (signatures, options) => {
+        assert.deepEqual(signatures, [broadcasts[0]]);
+        assert.equal(options.searchTransactionHistory, true);
+        return { value: [{ confirmationStatus: 'finalized', err: null }] };
+      },
+      getTransaction: async () => null,
+    });
+    return tracker;
+  }
+
+  function restart() {
+    return makeTracker(makeEngine(dir, {
+      copyConfig: { mode: 'live' }, keypair, executeSellFn: executeSellSwap,
+    }).engine);
+  }
+
+  try {
+    const tracker = makeTracker(engine);
+    assert.equal((await engine.handleTradeEvent(makeBuyEvent())).action, 'BUY');
+    tracker.recordTransaction({ k: tracker.key(event.wallet, event.signature), wallet: event.wallet }, [event]);
+    assert.ok(loadState(statePath).pendingSells[id]);
+    assert.ok(loadState(statePath).seen.includes(tracker.key(event.wallet, event.signature)));
+
+    const afterCrashBeforeSell = restart();
+    await afterCrashBeforeSell.drain();
+    assert.equal(quotes, 2);
+    assert.equal(broadcasts.length, 0);
+    assert.ok(loadState(statePath).pendingSells[id]);
+
+    quoteUnavailable = false;
+    const afterQuoteFailure = restart();
+    await afterQuoteFailure.drain();
+    assert.equal(quotes, 3);
+    assert.equal(broadcasts.length, 1);
+    const job = loadState(statePath).pendingSells[id];
+    assert.equal(job.swap.signature, broadcasts[0]);
+
+    await restart().drain();
+    let state = loadState(statePath);
+    assert.equal(state.pendingSells[id], undefined);
+    assert.equal(state.copytrade.closedPositions.length, 1);
+    assert.equal(state.copytrade.trades.filter(trade => trade.type === 'SELL').length, 1);
+
+    const cleanupInterrupted = restart();
+    cleanupInterrupted.commitState({ pendingSells: { [id]: job } });
+    await restart().drain();
+    state = loadState(statePath);
+    assert.equal(state.pendingSells[id], undefined);
+    assert.equal(state.copytrade.trades.filter(trade => trade.type === 'SELL').length, 1);
+    assert.equal(broadcasts.length, 1);
+    assert.equal(quotes, 3);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('SELL recovery reuses the signature until expiry and waits if RPC history is missing', async () => {
+  const keypair = Keypair.generate();
+  const payloads = [100, 200].map(lastValidBlockHeight => {
+    const tx = new VersionedTransaction(new TransactionMessage({
+      payerKey: keypair.publicKey,
+      recentBlockhash: Keypair.generate().publicKey.toBase58(),
+      instructions: [],
+    }).compileToV0Message());
+    return { swapTransaction: Buffer.from(tx.serialize()).toString('base64'), lastValidBlockHeight };
+  });
+  const originalFetch = globalThis.fetch;
+  let builds = 0;
+  globalThis.fetch = async (url) => new Response(JSON.stringify(
+    new URL(url).pathname.endsWith('/quote') ? { outAmount: '100000000' } : payloads[builds++],
+  ));
+
+  const broadcasts = [];
+  let swap;
+  let height = 99;
+  let firstSlot = 79;
+  let canConfirm = false;
+  const options = {
+    mode: 'live',
+    keypair,
+    tokenMint: config.usdcMint,
+    tokenAmount: 1,
+    slippageBps: 500,
+    onSwapPrepared: prepared => { swap = prepared; },
+    connection: {
+      getSlot: async () => 80,
+      getSignatureStatuses: async () => ({ value: [null] }),
+      getBlockHeight: async () => height,
+      getFirstAvailableBlock: async () => firstSlot,
+      getTransaction: async () => null,
+      sendRawTransaction: async bytes => { broadcasts.push(Buffer.from(bytes).toString('base64')); },
+      confirmTransaction: async () => {
+        if (!canConfirm) throw new Error('confirmation unavailable');
+        return { value: { err: null } };
+      },
+    },
+  };
+
+  try {
+    await assert.rejects(executeSellSwap(options), /confirmation unavailable/);
+    const original = swap;
+    await assert.rejects(executeSellSwap({ ...options, preparedSwap: swap }), /confirmation unavailable/);
+    assert.deepEqual(broadcasts, [original.transaction, original.transaction]);
+    assert.equal(builds, 1);
+
+    height = 101;
+    firstSlot = 90;
+    await assert.rejects(executeSellSwap({ ...options, preparedSwap: swap }), /RPC history cannot establish/);
+    assert.equal(builds, 1);
+    assert.equal(broadcasts.length, 2);
+
+    firstSlot = 79;
+    canConfirm = true;
+    const result = await executeSellSwap({ ...options, preparedSwap: swap });
+    assert.equal(builds, 2);
+    assert.notEqual(result.txSignature, original.signature);
+    assert.deepEqual(broadcasts, [original.transaction, original.transaction, swap.transaction]);
   } finally {
     globalThis.fetch = originalFetch;
   }

@@ -13,7 +13,8 @@ const PRIMARY_RECOVERY_CHECKS = 2;
 export class TradeTracker {
   constructor(options = {}) {
     this.copytrade = options.copytrade || null;
-    this.state = loadState(paths.state);
+    this.statePath = options.statePath || paths.state;
+    this.state = loadState(this.statePath);
     this.seen = new Set(this.state.seen);
     this.recorded = new Set(
       Object.entries(this.state.trades).flatMap(([wallet, trades]) =>
@@ -23,6 +24,7 @@ export class TradeTracker {
     this.subs = new Map();
     this.queue = [];
     this.draining = false;
+    this.pendingSellRetries = new Map();
     this.running = false;
     this.rpcUrls = [...new Set([config.rpcUrl, config.fallbackRpcUrl].filter(Boolean))];
     this.rpcIndex = 0;
@@ -141,18 +143,27 @@ export class TradeTracker {
 
   commitState(changes) {
     const next = { ...this.state, ...changes, lastUpdate: new Date().toISOString() };
-    saveState(paths.state, next);
+    saveState(this.statePath, next);
     this.state = next;
     return next;
   }
 
-  recordTransaction({ k, wallet }, events) {
+  recordTransaction({ k, wallet, isBackfill }, events) {
     const seen = [...this.state.seen, k].slice(-5000);
     if (events.length) {
       const history = [...(this.state.trades[wallet] ?? []), ...events]
         .sort((a, b) => a.slot - b.slot || a.timestamp - b.timestamp);
+      const pendingSells = { ...this.state.pendingSells };
+      if (this.copytrade && !isBackfill) {
+        for (const event of events) {
+          if (event.type !== 'SELL' || !this.passesTradeFilter(event)) continue;
+          const id = `${k}:${event.tokenMint}`;
+          pendingSells[id] ??= { event, mode: this.copytrade.copyConfig.mode };
+        }
+      }
       this.commitState({
         seen,
+        pendingSells,
         trades: { ...this.state.trades, [wallet]: history },
         positions: { ...this.state.positions, [wallet]: buildPositions(history) },
       });
@@ -250,10 +261,46 @@ export class TradeTracker {
     await this.backfill();
   }
 
+  async processPendingSells() {
+    if (!this.copytrade) return;
+    const blockedMints = new Set();
+    for (const [id, job] of Object.entries(this.state.pendingSells ?? {})) {
+      if (!this.running) return;
+      const { event, mode } = job;
+      if (mode !== this.copytrade.copyConfig.mode || blockedMints.has(event.tokenMint)) continue;
+      blockedMints.add(event.tokenMint);
+      const retry = this.pendingSellRetries.get(id);
+      if (retry?.at > Date.now()) continue;
+
+      try {
+        await this.copytrade.handleTradeEvent(event, {
+          pendingSell: job,
+          onSwapPrepared: (swap) => {
+            this.commitState({ pendingSells: {
+              ...this.state.pendingSells,
+              [id]: { ...job, swap },
+            } });
+          },
+        });
+        const pendingSells = { ...this.state.pendingSells };
+        delete pendingSells[id];
+        this.commitState({ pendingSells });
+        this.pendingSellRetries.delete(id);
+        blockedMints.delete(event.tokenMint);
+      } catch (error) {
+        const attempts = (retry?.attempts ?? 0) + 1;
+        const delay = Math.min(60_000, 5_000 * 2 ** Math.min(attempts - 1, 4));
+        this.pendingSellRetries.set(id, { attempts, at: Date.now() + delay });
+        console.warn(`[copytrade] Pending SELL ${id}: ${error.message}. Retrying in ${delay / 1000}s.`);
+      }
+    }
+  }
+
   async drain() {
     if (this.draining || !this.running) return;
     this.draining = true;
     try {
+      await this.processPendingSells();
       const count = this.queue.length;
       let processed = 0;
       for (let i = 0; i < count && processed < 15 && this.running; i++) {
@@ -289,6 +336,7 @@ export class TradeTracker {
           continue;
         }
         for (const event of events) await this.reportTrade(event, { isBackfill: Boolean(item.isBackfill) });
+        if (events.some(event => event.type === 'SELL')) await this.processPendingSells();
       }
     } finally {
       this.draining = false;
@@ -332,8 +380,12 @@ export class TradeTracker {
     return events;
   }
 
+  passesTradeFilter(event) {
+    return !(config.minTradeUsd > 0 && (event.amountUsd ?? 0) < config.minTradeUsd);
+  }
+
   async reportTrade(event, { isBackfill = false } = {}) {
-    if (config.minTradeUsd > 0 && (event.amountUsd ?? 0) < config.minTradeUsd) {
+    if (!this.passesTradeFilter(event)) {
       this.stats.skipped++;
       return;
     }
@@ -343,7 +395,12 @@ export class TradeTracker {
     if (config.notifyRawTrackerTrades) {
       await notifyTrade(event);
     }
-    if (this.copytrade) {
+    if (this.copytrade && event.type !== 'SELL') {
+      if (event.type === 'BUY' && !isBackfill &&
+          Object.values(this.state.pendingSells ?? {}).some(job => job.event.tokenMint === event.tokenMint)) {
+        console.log(`[copytrade] SKIP BUY ${event.tokenMint}: pending SELL`);
+        return;
+      }
       await this.copytrade.handleTradeEvent(event, { isBackfill }).catch((err) => {
         console.error(`[copytrade] error handling ${event.type} ${event.tokenMint}: ${err.message}`);
       });

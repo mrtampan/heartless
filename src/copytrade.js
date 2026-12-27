@@ -110,7 +110,7 @@ export class CopytradeEngine {
     return this.getLiveSolBalanceFn(this.connection, this.keypair);
   }
 
-  async handleTradeEvent(event, { isBackfill = false } = {}) {
+  async handleTradeEvent(event, { isBackfill = false, pendingSell, onSwapPrepared } = {}) {
     if (isBackfill) return { action: "SKIP", reason: "backfill" };
     if (!event?.tokenMint) return { action: "SKIP", reason: "invalid_event" };
 
@@ -123,7 +123,7 @@ export class CopytradeEngine {
         return await this.processBuySignal(event);
       }
       if (event.type === "SELL") {
-        return await this.processSellSignal(event);
+        return await this.processSellSignal(event, { pendingSell, onSwapPrepared });
       }
       return { action: "SKIP", reason: "unknown_type" };
     } finally {
@@ -321,7 +321,14 @@ export class CopytradeEngine {
     return { action: "BUY", trade: tradeRecord, position: newPosition };
   }
 
-  async processSellSignal(event) {
+  async processSellSignal(event, { pendingSell, onSwapPrepared } = {}) {
+    if (pendingSell && this.copyState.trades.some(trade =>
+      trade.type === "SELL" && trade.mode === pendingSell.mode &&
+      trade.tokenMint === event.tokenMint && trade.sourceWallet === event.wallet &&
+      trade.sourceTxSignature === event.signature
+    )) {
+      return { action: "SKIP", reason: "sell_already_recorded" };
+    }
     const cs = this.copyState;
     const position = cs.openPositions[event.tokenMint];
     if (!position) {
@@ -361,6 +368,8 @@ export class CopytradeEngine {
       slippageBps: this.copyConfig.slippageBps,
       tokenInfo,
       position,
+      preparedSwap: pendingSell?.swap,
+      onSwapPrepared,
     });
 
     const nowIso = new Date().toISOString();

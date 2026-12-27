@@ -75,7 +75,7 @@ export async function getLiveSolBalance(connection, keypair) {
   return lamports / 1e9;
 }
 
-export async function executeJupiterSwap({ connection, keypair, quoteResponse, retryBuild = false }) {
+async function prepareJupiterSwap({ keypair, quoteResponse, retryBuild = false }) {
   const res = await fetchJupiter(`${JUP_SWAP_BASE}/swap`, {
     method: 'POST',
     headers: jupHeaders(),
@@ -91,26 +91,74 @@ export async function executeJupiterSwap({ connection, keypair, quoteResponse, r
     const text = await res.text().catch(() => '');
     throw new Error(`Jupiter swap build failed (${res.status}): ${text.slice(0, 160)}`);
   }
-  const { swapTransaction } = await res.json();
-  if (!swapTransaction) throw new Error('Missing swapTransaction from Jupiter');
+  const { swapTransaction, lastValidBlockHeight } = await res.json();
+  if (!swapTransaction || !Number.isSafeInteger(lastValidBlockHeight) || lastValidBlockHeight <= 0) {
+    throw new Error('Missing swap transaction or expiry from Jupiter');
+  }
 
-  const latest = await connection.getLatestBlockhash('confirmed');
   const tx = VersionedTransaction.deserialize(Buffer.from(swapTransaction, 'base64'));
   tx.sign([keypair]);
+  return {
+    signature: bs58.encode(tx.signatures[0]),
+    blockhash: tx.message.recentBlockhash,
+    lastValidBlockHeight,
+    transaction: Buffer.from(tx.serialize()).toString('base64'),
+  };
+}
 
-  const signature = await connection.sendRawTransaction(tx.serialize(), {
+async function sendPreparedSwap(connection, { signature, blockhash, lastValidBlockHeight, transaction }) {
+  await connection.sendRawTransaction(Buffer.from(transaction, 'base64'), {
     skipPreflight: false,
     maxRetries: 3,
   });
 
   const confirmation = await connection.confirmTransaction(
-    { signature, blockhash: latest.blockhash, lastValidBlockHeight: latest.lastValidBlockHeight },
-    'confirmed',
+    { signature, blockhash, lastValidBlockHeight }, 'confirmed',
   );
   if (confirmation?.value?.err) {
     throw new Error(`Swap tx failed on-chain: ${JSON.stringify(confirmation.value.err)}`);
   }
   return signature;
+}
+
+export async function executeJupiterSwap({ connection, keypair, quoteResponse }) {
+  return sendPreparedSwap(connection, await prepareJupiterSwap({ keypair, quoteResponse }));
+}
+
+async function getSwapStatus(connection, signature) {
+  const result = await connection.getSignatureStatuses([signature], { searchTransactionHistory: true });
+  return result.value[0];
+}
+
+async function resumePreparedSell(connection, swap) {
+  let status = await getSwapStatus(connection, swap.signature);
+  if (!status) {
+    const height = await connection.getBlockHeight('finalized');
+    if (!Number.isSafeInteger(height) || height < 0) throw new Error('Invalid finalized block height');
+    if (height <= swap.lastValidBlockHeight) {
+      // The same signed bytes have the same signature, including after an ambiguous send error.
+      return sendPreparedSwap(connection, swap);
+    }
+
+    // Check history after the expiry boundary to catch a transaction that landed during the first lookup.
+    status = await getSwapStatus(connection, swap.signature);
+    if (!status) {
+      const tx = await connection.getTransaction(swap.signature, {
+        commitment: 'finalized',
+        maxSupportedTransactionVersion: 1,
+      });
+      if (tx?.meta) return tx.meta.err ? null : swap.signature;
+      const firstSlot = await connection.getFirstAvailableBlock();
+      if (tx || !Number.isSafeInteger(firstSlot) || firstSlot < 0 || firstSlot > swap.preparedAtSlot) {
+        throw new Error(`RPC history cannot establish the outcome of SELL ${swap.signature}`);
+      }
+      return null;
+    }
+  }
+
+  if (status.confirmationStatus === 'finalized') return status.err ? null : swap.signature;
+  if (status.confirmationStatus === 'confirmed' && !status.err) return swap.signature;
+  throw new Error(`Awaiting confirmation of SELL ${swap.signature}`);
 }
 
 async function readWalletDeltas(connection, signature, wallet) {
@@ -208,6 +256,8 @@ export async function executeSellSwap({
   slippageBps,
   tokenInfo,
   position,
+  preparedSwap,
+  onSwapPrepared,
 }) {
   const rawAmount = BigInt(Math.floor(tokenAmount * 10 ** decimals));
   if (rawAmount <= 0n) throw new Error('Token amount too small to sell');
@@ -244,20 +294,35 @@ export async function executeSellSwap({
   }
 
   if (!keypair) throw new Error('PRIVATE_KEY is required when mode=live');
-  const quote = await fetchJupiterQuote({
-    inputMint: tokenMint,
-    outputMint: config.solMint,
-    amountRaw: rawAmount.toString(),
-    slippageBps,
-  }, { retryTransient: true });
-  const txSignature = await executeJupiterSwap({
-    connection,
-    keypair,
-    quoteResponse: quote,
-    retryBuild: true,
-  });
-  let solReceived = quote?.outAmount ? rawToUi(BigInt(quote.outAmount), 9) : 0;
-  const deltas = await readWalletDeltas(connection, txSignature, keypair.publicKey.toBase58());
+  let swap = preparedSwap;
+  const wallet = keypair.publicKey.toBase58();
+  if (swap && swap.wallet !== wallet) {
+    throw new Error(`Pending SELL ${swap.signature} belongs to another wallet`);
+  }
+  let txSignature = swap ? await resumePreparedSell(connection, swap) : null;
+  if (!txSignature) {
+    const preparedAtSlot = onSwapPrepared ? await connection.getSlot('finalized') : null;
+    if (onSwapPrepared && (!Number.isSafeInteger(preparedAtSlot) || preparedAtSlot < 0)) {
+      throw new Error('Invalid finalized slot for SELL recovery');
+    }
+    const quote = await fetchJupiterQuote({
+      inputMint: tokenMint,
+      outputMint: config.solMint,
+      amountRaw: rawAmount.toString(),
+      slippageBps,
+    }, { retryTransient: true });
+    swap = {
+      ...await prepareJupiterSwap({ keypair, quoteResponse: quote, retryBuild: true }),
+      preparedAtSlot,
+      wallet,
+      outAmount: quote.outAmount,
+    };
+    await onSwapPrepared?.(swap);
+    txSignature = await sendPreparedSwap(connection, swap);
+  }
+
+  let solReceived = swap.outAmount ? rawToUi(BigInt(swap.outAmount), 9) : 0;
+  const deltas = await readWalletDeltas(connection, txSignature, wallet);
   const solDelta = deltas?.get(config.solMint);
   if (solDelta && solDelta.delta > 0n) {
     solReceived = rawToUi(solDelta.delta, 9);
