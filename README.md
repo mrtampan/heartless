@@ -1,0 +1,80 @@
+# Solana Copytrade Trenches
+
+Monitor tracked Solana wallets from `wallets.json` over WebSocket and automatically copytrade trenches token buys and sells (`dryrun` or `live` mode), with PnL tracking, `lesson.json` token snapshots, and a daily 08:10 WIB Morning Report PnL on Telegram.
+
+## Features
+
+- Real-time on-chain wallet transaction monitoring over WebSocket using balance-delta trade detection (DEX-agnostic).
+- Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minDeploySol`, `minSolToOpen`, and `gasReserve`.
+- Proportional copytrade **SELL** matching the target wallet's sold percentage (`100%` on full exit).
+- Raw tracker notifications are disabled by default — Telegram alerts are sent only on copytrade **BUY** and **SELL**, plus the **08:10 WIB Morning Report PnL**.
+- Persists all transactions, positions, and dryrun balance in `state.json`.
+- Saves complete token market & on-chain details for every bought token in `lesson.json` for post-trade analysis.
+
+## Setup
+
+Node.js 18 or later is required.
+
+```sh
+npm install
+cp .env.example .env
+cp user-config.json.example user-config.json
+cp wallets.json.example wallets.json
+```
+
+Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `PRIVATE_KEY` if running `mode=live`).
+
+## Configuration (`user-config.json`)
+
+- `mode`: `"dryrun"` or `"live"`
+- `maxPosition`: maximum concurrent open positions
+- `minTokenAge`: minimum token age in seconds (`0` = disabled)
+- `maxTokenAge`: maximum token age in seconds (`0` = disabled)
+- `minDeploySol`: minimum pool liquidity / deploy SOL (`0` = disabled)
+- `minSolToOpen`: minimum available SOL (above `gasReserve`) required to open a position
+- `gasReserve`: SOL reserved for transaction fees
+- `minTargetBuySol`: minimum SOL spent by the monitored wallet to trigger a copy-buy (default `0.1`)
+- `buyAmountSol`: SOL amount per copytrade buy (default `0.1`)
+
+## Add Tracked Wallets
+
+```sh
+node src/cli.js add <wallet-address> "Wallet Name"
+node src/cli.js wallets
+node src/cli.js remove <wallet-address>
+node src/cli.js status
+node src/cli.js test
+```
+
+Telegram commands:
+
+| Command | Description |
+|---|---|
+| `/status` | Show copytrade mode, balance, and realized PnL summary |
+| `/positions` | List open copytrade positions |
+| `/morning_report` | Send the PnL morning report (WIB) |
+| `/addwallet <address> [name]` | Add a tracked wallet |
+| `/removewallet <address>` | Remove a tracked wallet |
+| `/wallets` | List tracked wallets |
+| `/balances [wallet]` | Show SOL and SPL token balances |
+| `/help` | Show available bot commands |
+
+## Run
+
+```sh
+npm start
+```
+
+For PM2:
+
+```sh
+pm2 start ecosystem.config.cjs
+pm2 save
+pm2 logs heartless
+```
+
+## Tests
+
+```sh
+npm test
+```

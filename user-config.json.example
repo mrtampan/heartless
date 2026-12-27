@@ -1,0 +1,14 @@
+{
+  "mode": "dryrun",
+  "maxPosition": 5,
+  "minTokenAge": 0,
+  "maxTokenAge": 0,
+  "minDeploySol": 0,
+  "minSolToOpen": 0.1,
+  "gasReserve": 0.05,
+  "minTargetBuySol": 0.1,
+  "buyAmountSol": 0.1,
+  "slippageBps": 500,
+  "dryrunInitialSol": 10,
+  "morningBriefingTime": "08:10"
+}
