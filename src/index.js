@@ -31,7 +31,7 @@ async function main() {
 
   const c = config.copytrade;
   console.log(
-    `[copytrade] mode=${c.mode} | maxPos=${c.maxPosition} | buy=${c.buyAmountSol} SOL | minTarget=${c.minTargetBuySol} SOL | minAge=${c.minTokenAge}s | maxAge=${c.maxTokenAge}s | minDeploy=${c.minDeploySol} SOL | minSolToOpen=${c.minSolToOpen} | gasReserve=${c.gasReserve}`,
+    `[copytrade] mode=${c.mode} | maxPos=${c.maxPosition} | buy=${c.buyAmountSol} SOL | minTarget=${c.minTargetBuySol} SOL | minAge=${c.minTokenAge}s | maxAge=${c.maxTokenAge}s | minLiquiditySol=${c.minLiquiditySol} SOL | minSolToOpen=${c.minSolToOpen} | gasReserve=${c.gasReserve}`,
   );
   console.log(
     `[notifications] rawTracker=${config.notifyRawTrackerTrades} | morningReport=${config.telegram.morningBriefingTime} WIB`,

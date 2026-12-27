@@ -68,7 +68,10 @@ export const config = {
     maxPosition: Math.max(1, num(copyFileConfig.maxPosition, 5)),
     minTokenAge: Math.max(0, num(copyFileConfig.minTokenAge, 0)),
     maxTokenAge: Math.max(0, num(copyFileConfig.maxTokenAge, 0)),
-    minDeploySol: Math.max(0, num(copyFileConfig.minDeploySol, 0)),
+    minLiquiditySol: Math.max(0, num(
+      copyFileConfig.minLiquiditySol,
+      num(copyFileConfig.deployAmountSol, num(copyFileConfig.minDeploySol, 0)),
+    )),
     minSolToOpen: Math.max(0, num(copyFileConfig.minSolToOpen, 0.1)),
     gasReserve: Math.max(0, num(copyFileConfig.gasReserve, 0.05)),
     minTargetBuySol: Math.max(0, num(copyFileConfig.minTargetBuySol, 0.1)),

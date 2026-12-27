@@ -5,7 +5,7 @@ Monitor tracked Solana wallets from `wallets.json` over WebSocket and automatica
 ## Features
 
 - Real-time on-chain wallet transaction monitoring over WebSocket using balance-delta trade detection (DEX-agnostic).
-- Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minDeploySol`, `minSolToOpen`, and `gasReserve`.
+- Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minLiquiditySol`, `minSolToOpen`, and `gasReserve`.
 - Proportional copytrade **SELL** matching the target wallet's sold percentage (`100%` on full exit).
 - Raw tracker notifications are disabled by default — Telegram alerts are sent only on copytrade **BUY** and **SELL**, plus the **08:10 WIB Morning Report PnL**.
 - Persists all transactions, positions, and dryrun balance in `state.json`.
@@ -30,7 +30,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `PRIVATE_KEY` if 
 - `maxPosition`: maximum concurrent open positions
 - `minTokenAge`: minimum token age in seconds (`0` = disabled)
 - `maxTokenAge`: maximum token age in seconds (`0` = disabled)
-- `minDeploySol`: minimum pool liquidity / deploy SOL (`0` = disabled)
+- `minLiquiditySol`: minimum estimated pool liquidity in SOL required for a copy-buy (`0` = disabled)
 - `minSolToOpen`: minimum available SOL (above `gasReserve`) required to open a position
 - `gasReserve`: SOL reserved for transaction fees
 - `minTargetBuySol`: minimum SOL spent by the monitored wallet to trigger a copy-buy (default `0.1`)

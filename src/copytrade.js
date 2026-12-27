@@ -1,21 +1,31 @@
-import { config, paths } from './config.js';
-import { loadState, saveState, briefingDay } from './monitoring.js';
-import { fetchTokenDetails } from './token-info.js';
-import { recordLessonBuy, recordLessonSell } from './lessons.js';
-import { solPriceUsd } from './price.js';
-import { executeBuySwap, executeSellSwap, getLiveSolBalance, loadKeypair } from './swap.js';
-import { sendHtml } from './telegram.js';
+import { config, paths } from "./config.js";
+import { loadState, saveState, briefingDay } from "./monitoring.js";
+import { fetchTokenDetails } from "./token-info.js";
+import { recordLessonBuy, recordLessonSell } from "./lessons.js";
+import { solPriceUsd } from "./price.js";
+import {
+  executeBuySwap,
+  executeSellSwap,
+  getLiveSolBalance,
+  loadKeypair,
+} from "./swap.js";
+import { sendHtml } from "./telegram.js";
 
 function esc(value) {
-  return String(value ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
 }
 
 function short(value) {
-  return value ? `${value.slice(0, 5)}…${value.slice(-5)}` : 'Unknown';
+  return value ? `${value.slice(0, 5)}…${value.slice(-5)}` : "Unknown";
 }
 
 function fmtNum(value, maxDecimals = 6) {
-  return Number(value || 0).toLocaleString('en-US', { maximumFractionDigits: maxDecimals });
+  return Number(value || 0).toLocaleString("en-US", {
+    maximumFractionDigits: maxDecimals,
+  });
 }
 
 function defaultCopyState(dryrunInitialSol) {
@@ -31,13 +41,17 @@ function defaultCopyState(dryrunInitialSol) {
 export class CopytradeEngine {
   constructor(options = {}) {
     this.copyConfig = options.copyConfig || config.copytrade;
-    this.morningTime = options.morningTime || config.telegram.morningBriefingTime || '08:10';
+    this.morningTime =
+      options.morningTime || config.telegram.morningBriefingTime || "08:10";
     this.statePath = options.statePath || paths.state;
     this.lessonsPath = options.lessonsPath || paths.lessons;
     this.connection = options.connection || null;
-    this.keypair = options.keypair !== undefined
-      ? options.keypair
-      : (this.copyConfig.mode === 'live' ? loadKeypair() : null);
+    this.keypair =
+      options.keypair !== undefined
+        ? options.keypair
+        : this.copyConfig.mode === "live"
+          ? loadKeypair()
+          : null;
 
     this.fetchTokenDetailsFn = options.fetchTokenDetailsFn || fetchTokenDetails;
     this.executeBuyFn = options.executeBuyFn || executeBuySwap;
@@ -77,89 +91,123 @@ export class CopytradeEngine {
     if (this.onStateCommit) {
       this.state = this.onStateCommit({ copytrade: nextCopyState });
     } else {
-      const next = { ...this.state, copytrade: nextCopyState, lastUpdate: new Date().toISOString() };
+      const next = {
+        ...this.state,
+        copytrade: nextCopyState,
+        lastUpdate: new Date().toISOString(),
+      };
       saveState(this.statePath, next);
       this.state = next;
     }
   }
 
   async getAvailableSol() {
-    if (this.copyConfig.mode === 'dryrun') {
-      return Number(this.copyState.dryrunSolBalance ?? this.copyConfig.dryrunInitialSol);
+    if (this.copyConfig.mode === "dryrun") {
+      return Number(
+        this.copyState.dryrunSolBalance ?? this.copyConfig.dryrunInitialSol,
+      );
     }
     return this.getLiveSolBalanceFn(this.connection, this.keypair);
   }
 
   async handleTradeEvent(event, { isBackfill = false } = {}) {
-    if (isBackfill) return { action: 'SKIP', reason: 'backfill' };
-    if (!event?.tokenMint) return { action: 'SKIP', reason: 'invalid_event' };
+    if (isBackfill) return { action: "SKIP", reason: "backfill" };
+    if (!event?.tokenMint) return { action: "SKIP", reason: "invalid_event" };
 
     if (this.inflightMints.has(event.tokenMint)) {
-      return { action: 'SKIP', reason: 'inflight' };
+      return { action: "SKIP", reason: "inflight" };
     }
     this.inflightMints.add(event.tokenMint);
     try {
-      if (event.type === 'BUY') {
+      if (event.type === "BUY") {
         return await this.processBuySignal(event);
       }
-      if (event.type === 'SELL') {
+      if (event.type === "SELL") {
         return await this.processSellSignal(event);
       }
-      return { action: 'SKIP', reason: 'unknown_type' };
+      return { action: "SKIP", reason: "unknown_type" };
     } finally {
       this.inflightMints.delete(event.tokenMint);
     }
   }
 
   async processBuySignal(event) {
-    if (event.quoteSymbol !== 'SOL') {
-      return { action: 'SKIP', reason: 'non_sol_quote' };
+    if (event.quoteSymbol !== "SOL") {
+      return { action: "SKIP", reason: "non_sol_quote" };
     }
     if ((event.quoteAmount ?? 0) < this.copyConfig.minTargetBuySol) {
-      return { action: 'SKIP', reason: `target_buy_below_${this.copyConfig.minTargetBuySol}_sol` };
+      return {
+        action: "SKIP",
+        reason: `target_buy_below_${this.copyConfig.minTargetBuySol}_sol`,
+      };
     }
 
     const cs = this.copyState;
-    if (!this.copyConfig.allowMultipleBuysPerToken && cs.openPositions[event.tokenMint]) {
-      return { action: 'SKIP', reason: 'already_in_position' };
+    if (
+      !this.copyConfig.allowMultipleBuysPerToken &&
+      cs.openPositions[event.tokenMint]
+    ) {
+      return { action: "SKIP", reason: "already_in_position" };
     }
 
-    const openCount = Object.values(cs.openPositions)
-      .filter(position => position.mode === this.copyConfig.mode)
-      .length;
+    const openCount = Object.values(cs.openPositions).filter(
+      (position) => position.mode === this.copyConfig.mode,
+    ).length;
     if (openCount >= this.copyConfig.maxPosition) {
-      console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: maxPosition (${openCount}/${this.copyConfig.maxPosition})`);
-      return { action: 'SKIP', reason: 'max_position_reached' };
+      console.log(
+        `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: maxPosition (${openCount}/${this.copyConfig.maxPosition})`,
+      );
+      return { action: "SKIP", reason: "max_position_reached" };
     }
 
     const solBalance = await this.getAvailableSol();
     const availableAfterReserve = solBalance - this.copyConfig.gasReserve;
-    if (availableAfterReserve < this.copyConfig.minSolToOpen || availableAfterReserve < this.copyConfig.buyAmountSol) {
-      console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: insufficient SOL (bal=${solBalance.toFixed(4)}, reserve=${this.copyConfig.gasReserve})`);
-      return { action: 'SKIP', reason: 'insufficient_sol' };
+    if (
+      availableAfterReserve < this.copyConfig.minSolToOpen ||
+      availableAfterReserve < this.copyConfig.buyAmountSol
+    ) {
+      console.log(
+        `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: insufficient SOL (bal=${solBalance.toFixed(4)}, reserve=${this.copyConfig.gasReserve})`,
+      );
+      return { action: "SKIP", reason: "insufficient_sol" };
     }
 
     const solUsd = await this.solPriceFn();
     const tokenInfo = await this.fetchTokenDetailsFn(event.tokenMint, solUsd);
 
     if (this.copyConfig.minTokenAge > 0) {
-      if (tokenInfo.tokenAgeSeconds == null || tokenInfo.tokenAgeSeconds < this.copyConfig.minTokenAge) {
-        console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s < minTokenAge=${this.copyConfig.minTokenAge}s`);
-        return { action: 'SKIP', reason: 'min_token_age' };
+      if (
+        tokenInfo.tokenAgeSeconds == null ||
+        tokenInfo.tokenAgeSeconds < this.copyConfig.minTokenAge
+      ) {
+        console.log(
+          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s < minTokenAge=${this.copyConfig.minTokenAge}s`,
+        );
+        return { action: "SKIP", reason: "min_token_age" };
       }
     }
 
     if (this.copyConfig.maxTokenAge > 0) {
-      if (tokenInfo.tokenAgeSeconds == null || tokenInfo.tokenAgeSeconds > this.copyConfig.maxTokenAge) {
-        console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s > maxTokenAge=${this.copyConfig.maxTokenAge}s`);
-        return { action: 'SKIP', reason: 'max_token_age' };
+      if (
+        tokenInfo.tokenAgeSeconds == null ||
+        tokenInfo.tokenAgeSeconds > this.copyConfig.maxTokenAge
+      ) {
+        console.log(
+          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s > maxTokenAge=${this.copyConfig.maxTokenAge}s`,
+        );
+        return { action: "SKIP", reason: "max_token_age" };
       }
     }
 
-    if (this.copyConfig.minDeploySol > 0) {
-      if (tokenInfo.deploySol == null || tokenInfo.deploySol < this.copyConfig.minDeploySol) {
-        console.log(`[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: deploySol=${tokenInfo.deploySol} < minDeploySol=${this.copyConfig.minDeploySol}`);
-        return { action: 'SKIP', reason: 'min_deploy_sol' };
+    if (this.copyConfig.minLiquiditySol > 0) {
+      if (
+        tokenInfo.deploySol == null ||
+        tokenInfo.deploySol < this.copyConfig.minLiquiditySol
+      ) {
+        console.log(
+          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: deploySol=${tokenInfo.deploySol} < minLiquiditySol=${this.copyConfig.minLiquiditySol}`,
+        );
+        return { action: "SKIP", reason: "min_liquidity_sol" };
       }
     }
 
@@ -179,7 +227,8 @@ export class CopytradeEngine {
     const nowMs = Date.now();
     const positionId = `${event.tokenMint}:${nowMs}`;
     const symbol = event.tokenSymbol || tokenInfo.symbol || null;
-    const name = event.tokenName || tokenInfo.name || symbol || short(event.tokenMint);
+    const name =
+      event.tokenName || tokenInfo.name || symbol || short(event.tokenMint);
 
     const newPosition = {
       id: positionId,
@@ -206,7 +255,7 @@ export class CopytradeEngine {
     const tradeRecord = {
       id: `buy:${swapResult.txSignature}`,
       positionId,
-      type: 'BUY',
+      type: "BUY",
       mode: this.copyConfig.mode,
       tokenMint: event.tokenMint,
       symbol,
@@ -223,9 +272,16 @@ export class CopytradeEngine {
       datetime: nowIso,
     };
 
-    const nextDryrunBal = this.copyConfig.mode === 'dryrun'
-      ? Number((solBalance - swapResult.solSpent - (swapResult.feeSol || 0)).toFixed(9))
-      : cs.dryrunSolBalance;
+    const nextDryrunBal =
+      this.copyConfig.mode === "dryrun"
+        ? Number(
+            (
+              solBalance -
+              swapResult.solSpent -
+              (swapResult.feeSol || 0)
+            ).toFixed(9),
+          )
+        : cs.dryrunSolBalance;
 
     this.commitCopyState({
       ...cs,
@@ -255,33 +311,41 @@ export class CopytradeEngine {
       tokenSnapshot: tokenInfo,
     });
 
-    console.log(`[copytrade:${this.copyConfig.mode.toUpperCase()}] BUY ${symbol || short(event.tokenMint)} | ${swapResult.solSpent} SOL -> ${fmtNum(swapResult.tokensReceived, 4)} | source=${event.walletName}`);
-    await this.notifyFn(this.formatBuyNotification(tradeRecord, tokenInfo, event));
+    console.log(
+      `[copytrade:${this.copyConfig.mode.toUpperCase()}] BUY ${symbol || short(event.tokenMint)} | ${swapResult.solSpent} SOL -> ${fmtNum(swapResult.tokensReceived, 4)} | source=${event.walletName}`,
+    );
+    await this.notifyFn(
+      this.formatBuyNotification(tradeRecord, tokenInfo, event),
+    );
 
-    return { action: 'BUY', trade: tradeRecord, position: newPosition };
+    return { action: "BUY", trade: tradeRecord, position: newPosition };
   }
 
   async processSellSignal(event) {
     const cs = this.copyState;
     const position = cs.openPositions[event.tokenMint];
     if (!position) {
-      return { action: 'SKIP', reason: 'no_open_position' };
+      return { action: "SKIP", reason: "no_open_position" };
     }
     if (position.mode !== this.copyConfig.mode) {
-      console.log(`[copytrade] SKIP SELL ${position.symbol || short(event.tokenMint)}: position mode ${position.mode || 'unknown'} != ${this.copyConfig.mode}`);
-      return { action: 'SKIP', reason: 'mode_mismatch' };
+      console.log(
+        `[copytrade] SKIP SELL ${position.symbol || short(event.tokenMint)}: position mode ${position.mode || "unknown"} != ${this.copyConfig.mode}`,
+      );
+      return { action: "SKIP", reason: "mode_mismatch" };
     }
 
-    const rawPct = event.soldAll || (event.soldPercent != null && event.soldPercent >= 99.5)
-      ? 100
-      : Math.min(100, Math.max(0.01, event.soldPercent ?? 100));
+    const rawPct =
+      event.soldAll || (event.soldPercent != null && event.soldPercent >= 99.5)
+        ? 100
+        : Math.min(100, Math.max(0.01, event.soldPercent ?? 100));
 
-    const tokensToSell = rawPct >= 100
-      ? position.remainingTokens
-      : position.remainingTokens * (rawPct / 100);
+    const tokensToSell =
+      rawPct >= 100
+        ? position.remainingTokens
+        : position.remainingTokens * (rawPct / 100);
 
     if (tokensToSell <= 0) {
-      return { action: 'SKIP', reason: 'zero_remaining_tokens' };
+      return { action: "SKIP", reason: "zero_remaining_tokens" };
     }
 
     const solUsd = await this.solPriceFn();
@@ -301,15 +365,21 @@ export class CopytradeEngine {
 
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
-    const remainingTokens = rawPct >= 100 ? 0 : Math.max(0, position.remainingTokens - tokensToSell);
+    const remainingTokens =
+      rawPct >= 100 ? 0 : Math.max(0, position.remainingTokens - tokensToSell);
     const closed = rawPct >= 100 || remainingTokens <= 0;
 
     const totalSoldTokens = position.totalSoldTokens + tokensToSell;
-    const totalSolReceived = Number((position.totalSolReceived + swapResult.solReceived).toFixed(9));
-    const realizedPnlSol = Number((totalSolReceived - position.entrySol).toFixed(9));
-    const realizedPnlPercent = position.entrySol > 0
-      ? Number(((realizedPnlSol / position.entrySol) * 100).toFixed(2))
-      : 0;
+    const totalSolReceived = Number(
+      (position.totalSolReceived + swapResult.solReceived).toFixed(9),
+    );
+    const realizedPnlSol = Number(
+      (totalSolReceived - position.entrySol).toFixed(9),
+    );
+    const realizedPnlPercent =
+      position.entrySol > 0
+        ? Number(((realizedPnlSol / position.entrySol) * 100).toFixed(2))
+        : 0;
 
     const updatedPosition = {
       ...position,
@@ -335,7 +405,7 @@ export class CopytradeEngine {
     const tradeRecord = {
       id: `sell:${swapResult.txSignature}`,
       positionId: position.id,
-      type: 'SELL',
+      type: "SELL",
       mode: this.copyConfig.mode,
       tokenMint: event.tokenMint,
       symbol: position.symbol,
@@ -365,12 +435,20 @@ export class CopytradeEngine {
       nextOpen[event.tokenMint] = updatedPosition;
     }
 
-    const currentBal = this.copyConfig.mode === 'dryrun'
-      ? Number(cs.dryrunSolBalance ?? this.copyConfig.dryrunInitialSol)
-      : cs.dryrunSolBalance;
-    const nextDryrunBal = this.copyConfig.mode === 'dryrun'
-      ? Number((currentBal + swapResult.solReceived - (swapResult.feeSol || 0)).toFixed(9))
-      : cs.dryrunSolBalance;
+    const currentBal =
+      this.copyConfig.mode === "dryrun"
+        ? Number(cs.dryrunSolBalance ?? this.copyConfig.dryrunInitialSol)
+        : cs.dryrunSolBalance;
+    const nextDryrunBal =
+      this.copyConfig.mode === "dryrun"
+        ? Number(
+            (
+              currentBal +
+              swapResult.solReceived -
+              (swapResult.feeSol || 0)
+            ).toFixed(9),
+          )
+        : cs.dryrunSolBalance;
 
     this.commitCopyState({
       ...cs,
@@ -391,80 +469,118 @@ export class CopytradeEngine {
       closed,
     });
 
-    console.log(`[copytrade:${this.copyConfig.mode.toUpperCase()}] SELL ${position.symbol || short(event.tokenMint)} | ${rawPct.toFixed(1)}% -> ${fmtNum(swapResult.solReceived, 4)} SOL | PnL: ${realizedPnlSol >= 0 ? '+' : ''}${fmtNum(realizedPnlSol, 4)} SOL (${realizedPnlPercent}%)`);
-    await this.notifyFn(this.formatSellNotification(tradeRecord, updatedPosition));
+    console.log(
+      `[copytrade:${this.copyConfig.mode.toUpperCase()}] SELL ${position.symbol || short(event.tokenMint)} | ${rawPct.toFixed(1)}% -> ${fmtNum(swapResult.solReceived, 4)} SOL | PnL: ${realizedPnlSol >= 0 ? "+" : ""}${fmtNum(realizedPnlSol, 4)} SOL (${realizedPnlPercent}%)`,
+    );
+    await this.notifyFn(
+      this.formatSellNotification(tradeRecord, updatedPosition),
+    );
 
-    return { action: 'SELL', trade: tradeRecord, position: updatedPosition };
+    return { action: "SELL", trade: tradeRecord, position: updatedPosition };
   }
 
   formatBuyNotification(trade, tokenInfo, sourceEvent) {
-    const modeTag = trade.mode === 'live' ? 'LIVE' : 'DRYRUN';
+    const modeTag = trade.mode === "live" ? "LIVE" : "DRYRUN";
     const tokenLabel = trade.symbol || short(trade.tokenMint);
-    const txLine = trade.mode === 'live'
-      ? `<a href="https://solscan.io/tx/${encodeURIComponent(trade.txSignature)}">View TX</a>`
-      : `Sim TX: <code>${esc(trade.txSignature)}</code>`;
-    const ageStr = tokenInfo?.tokenAgeSeconds != null ? `${tokenInfo.tokenAgeSeconds}s` : 'N/A';
-    const deployStr = tokenInfo?.deploySol != null ? `${fmtNum(tokenInfo.deploySol, 2)} SOL` : 'N/A';
+    const txLine =
+      trade.mode === "live"
+        ? `<a href="https://solscan.io/tx/${encodeURIComponent(trade.txSignature)}">View TX</a>`
+        : `Sim TX: <code>${esc(trade.txSignature)}</code>`;
+    const ageStr =
+      tokenInfo?.tokenAgeSeconds != null
+        ? `${tokenInfo.tokenAgeSeconds}s`
+        : "N/A";
+    const deployStr =
+      tokenInfo?.deploySol != null
+        ? `${fmtNum(tokenInfo.deploySol, 2)} SOL`
+        : "N/A";
 
     return [
       `<b>[${modeTag}] COPYTRADE BUY ${esc(tokenLabel)}</b>`,
       `Token: ${esc(trade.name || tokenLabel)}`,
       `Mint: <code>${esc(trade.tokenMint)}</code>`,
       `Spent: ${fmtNum(trade.solAmount, 4)} SOL ($${fmtNum(trade.usdValue, 2)})`,
-      `Received: ${fmtNum(trade.tokenAmount, 4)} ${esc(trade.symbol || '')}`,
+      `Received: ${fmtNum(trade.tokenAmount, 4)} ${esc(trade.symbol || "")}`,
       `Age: ${ageStr} | Deploy/Liq: ${deployStr}`,
       `Copy from: ${esc(sourceEvent.walletName)} (${fmtNum(sourceEvent.quoteAmount, 3)} SOL)`,
       txLine,
-    ].join('\n');
+    ].join("\n");
   }
 
   formatSellNotification(trade, position) {
-    const modeTag = trade.mode === 'live' ? 'LIVE' : 'DRYRUN';
+    const modeTag = trade.mode === "live" ? "LIVE" : "DRYRUN";
     const tokenLabel = trade.symbol || short(trade.tokenMint);
-    const pnlSign = trade.realizedPnlSol >= 0 ? '+' : '';
-    const txLine = trade.mode === 'live'
-      ? `<a href="https://solscan.io/tx/${encodeURIComponent(trade.txSignature)}">View TX</a>`
-      : `Sim TX: <code>${esc(trade.txSignature)}</code>`;
+    const pnlSign = trade.realizedPnlSol >= 0 ? "+" : "";
+    const txLine =
+      trade.mode === "live"
+        ? `<a href="https://solscan.io/tx/${encodeURIComponent(trade.txSignature)}">View TX</a>`
+        : `Sim TX: <code>${esc(trade.txSignature)}</code>`;
 
     return [
-      `<b>[${modeTag}] COPYTRADE SELL ${esc(tokenLabel)}${trade.closed ? ' (FULL EXIT)' : ''}</b>`,
+      `<b>[${modeTag}] COPYTRADE SELL ${esc(tokenLabel)}${trade.closed ? " (FULL EXIT)" : ""}</b>`,
       `Token: ${esc(trade.name || tokenLabel)}`,
       `Mint: <code>${esc(trade.tokenMint)}</code>`,
-      `Sold Portion: ${trade.sellPercent.toFixed(2)}% (${fmtNum(trade.tokenAmount, 4)} ${esc(trade.symbol || '')})`,
+      `Sold Portion: ${trade.sellPercent.toFixed(2)}% (${fmtNum(trade.tokenAmount, 4)} ${esc(trade.symbol || "")})`,
       `Received: ${fmtNum(trade.solAmount, 4)} SOL ($${fmtNum(trade.usdValue, 2)})`,
       `Realized PnL: ${pnlSign}${fmtNum(trade.realizedPnlSol, 4)} SOL (${pnlSign}${trade.realizedPnlPercent}%)`,
       `Copy from: ${esc(trade.sourceWalletName)}`,
       txLine,
-    ].join('\n');
+    ].join("\n");
   }
 
   formatMorningPnlReport({ date, from, until }, solUsd = 0) {
     const cs = this.copyState;
-    const dayTrades = (cs.trades || []).filter(t => t.mode === this.copyConfig.mode && t.timestamp >= from && t.timestamp < until);
-    const buys = dayTrades.filter(t => t.type === 'BUY');
-    const sells = dayTrades.filter(t => t.type === 'SELL');
-    const fullExits = sells.filter(t => t.closed);
+    const dayTrades = (cs.trades || []).filter(
+      (t) =>
+        t.mode === this.copyConfig.mode &&
+        t.timestamp >= from &&
+        t.timestamp < until,
+    );
+    const buys = dayTrades.filter((t) => t.type === "BUY");
+    const sells = dayTrades.filter((t) => t.type === "SELL");
+    const fullExits = sells.filter((t) => t.closed);
 
-    const dayClosed = (cs.closedPositions || []).filter(p => p.mode === this.copyConfig.mode && p.closedAtMs >= from && p.closedAtMs < until);
-    const wins = dayClosed.filter(p => p.realizedPnlSol > 0.000001);
-    const losses = dayClosed.filter(p => p.realizedPnlSol < -0.000001);
-    const winRate = dayClosed.length ? ((wins.length / dayClosed.length) * 100).toFixed(1) : '0.0';
+    const dayClosed = (cs.closedPositions || []).filter(
+      (p) =>
+        p.mode === this.copyConfig.mode &&
+        p.closedAtMs >= from &&
+        p.closedAtMs < until,
+    );
+    const wins = dayClosed.filter((p) => p.realizedPnlSol > 0.000001);
+    const losses = dayClosed.filter((p) => p.realizedPnlSol < -0.000001);
+    const winRate = dayClosed.length
+      ? ((wins.length / dayClosed.length) * 100).toFixed(1)
+      : "0.0";
 
     const solSpent = buys.reduce((sum, t) => sum + (t.solAmount || 0), 0);
     const solReceived = sells.reduce((sum, t) => sum + (t.solAmount || 0), 0);
-    const realizedPnlSol = dayClosed.reduce((sum, p) => sum + (p.realizedPnlSol || 0), 0);
-    const closedCostBasis = dayClosed.reduce((sum, p) => sum + (p.entrySol || 0), 0);
-    const realizedPnlPct = closedCostBasis > 0 ? ((realizedPnlSol / closedCostBasis) * 100).toFixed(2) : '0.00';
+    const realizedPnlSol = dayClosed.reduce(
+      (sum, p) => sum + (p.realizedPnlSol || 0),
+      0,
+    );
+    const closedCostBasis = dayClosed.reduce(
+      (sum, p) => sum + (p.entrySol || 0),
+      0,
+    );
+    const realizedPnlPct =
+      closedCostBasis > 0
+        ? ((realizedPnlSol / closedCostBasis) * 100).toFixed(2)
+        : "0.00";
 
-    const openList = Object.values(cs.openPositions || {}).filter(p => p.mode === this.copyConfig.mode);
+    const openList = Object.values(cs.openPositions || {}).filter(
+      (p) => p.mode === this.copyConfig.mode,
+    );
     const openCostSol = openList.reduce((sum, p) => sum + (p.entrySol || 0), 0);
 
-    const sortedClosed = [...dayClosed].sort((a, b) => (b.realizedPnlSol || 0) - (a.realizedPnlSol || 0));
+    const sortedClosed = [...dayClosed].sort(
+      (a, b) => (b.realizedPnlSol || 0) - (a.realizedPnlSol || 0),
+    );
     const best = sortedClosed[0];
     const worst = sortedClosed.at(-1);
 
-    const pnlSign = realizedPnlSol >= 0 ? '+' : '';
-    const pnlUsdStr = solUsd > 0 ? ` (${pnlSign}$${fmtNum(realizedPnlSol * solUsd, 2)})` : '';
+    const pnlSign = realizedPnlSol >= 0 ? "+" : "";
+    const pnlUsdStr =
+      solUsd > 0 ? ` (${pnlSign}$${fmtNum(realizedPnlSol * solUsd, 2)})` : "";
 
     const lines = [
       `<b>Morning Report PnL | ${date} WIB</b>`,
@@ -476,29 +592,33 @@ export class CopytradeEngine {
       `Open Positions: ${openList.length}/${this.copyConfig.maxPosition} (Cost: ${fmtNum(openCostSol, 4)} SOL)`,
     ];
 
-    if (this.copyConfig.mode === 'dryrun') {
+    if (this.copyConfig.mode === "dryrun") {
       lines.push(`Dryrun Balance: ${fmtNum(cs.dryrunSolBalance, 4)} SOL`);
     }
     if (best) {
-      lines.push(`Best: ${esc(best.symbol || short(best.tokenMint))} (${best.realizedPnlSol >= 0 ? '+' : ''}${fmtNum(best.realizedPnlSol, 4)} SOL)`);
+      lines.push(
+        `Best: ${esc(best.symbol || short(best.tokenMint))} (${best.realizedPnlSol >= 0 ? "+" : ""}${fmtNum(best.realizedPnlSol, 4)} SOL)`,
+      );
     }
     if (worst && worst.id !== best?.id) {
-      lines.push(`Worst: ${esc(worst.symbol || short(worst.tokenMint))} (${worst.realizedPnlSol >= 0 ? '+' : ''}${fmtNum(worst.realizedPnlSol, 4)} SOL)`);
+      lines.push(
+        `Worst: ${esc(worst.symbol || short(worst.tokenMint))} (${worst.realizedPnlSol >= 0 ? "+" : ""}${fmtNum(worst.realizedPnlSol, 4)} SOL)`,
+      );
     }
 
-    return lines.join('\n');
+    return lines.join("\n");
   }
 
   async sendMorningPnlReport({ force = false, now = new Date() } = {}) {
-    if (this.sendingMorningReport) return { sent: false, reason: 'busy' };
+    if (this.sendingMorningReport) return { sent: false, reason: "busy" };
     const day = force
-      ? briefingDay(now, '00:00')
+      ? briefingDay(now, "00:00")
       : briefingDay(now, this.morningTime);
-    if (!day) return { sent: false, reason: 'before_schedule' };
+    if (!day) return { sent: false, reason: "before_schedule" };
 
     const cs = this.copyState;
     if (!force && cs.morningPnlReport?.date === day.date) {
-      return { sent: false, reason: 'already_sent' };
+      return { sent: false, reason: "already_sent" };
     }
 
     this.sendingMorningReport = true;
@@ -506,11 +626,15 @@ export class CopytradeEngine {
       const solUsd = await this.solPriceFn();
       const html = this.formatMorningPnlReport(day, solUsd);
       const res = await this.notifyFn(html);
-      if (!res) return { sent: false, reason: 'telegram_failed', date: day.date };
+      if (!res)
+        return { sent: false, reason: "telegram_failed", date: day.date };
       if (!force) {
         this.commitCopyState({
           ...this.copyState,
-          morningPnlReport: { date: day.date, sentAt: new Date().toISOString() },
+          morningPnlReport: {
+            date: day.date,
+            sentAt: new Date().toISOString(),
+          },
         });
       }
       return { sent: true, date: day.date, html };
@@ -521,10 +645,19 @@ export class CopytradeEngine {
 
   getStatusSummary() {
     const cs = this.copyState;
-    const open = Object.values(cs.openPositions || {}).filter(p => p.mode === this.copyConfig.mode);
-    const closed = (cs.closedPositions || []).filter(p => p.mode === this.copyConfig.mode);
-    const trades = (cs.trades || []).filter(t => t.mode === this.copyConfig.mode);
-    const totalPnl = closed.reduce((sum, p) => sum + (p.realizedPnlSol || 0), 0);
+    const open = Object.values(cs.openPositions || {}).filter(
+      (p) => p.mode === this.copyConfig.mode,
+    );
+    const closed = (cs.closedPositions || []).filter(
+      (p) => p.mode === this.copyConfig.mode,
+    );
+    const trades = (cs.trades || []).filter(
+      (t) => t.mode === this.copyConfig.mode,
+    );
+    const totalPnl = closed.reduce(
+      (sum, p) => sum + (p.realizedPnlSol || 0),
+      0,
+    );
     return {
       mode: this.copyConfig.mode,
       maxPosition: this.copyConfig.maxPosition,
@@ -532,7 +665,8 @@ export class CopytradeEngine {
       closedCount: closed.length,
       totalTrades: trades.length,
       totalRealizedPnlSol: Number(totalPnl.toFixed(6)),
-      dryrunSolBalance: this.copyConfig.mode === 'dryrun' ? cs.dryrunSolBalance : null,
+      dryrunSolBalance:
+        this.copyConfig.mode === "dryrun" ? cs.dryrunSolBalance : null,
       openPositions: open,
     };
   }

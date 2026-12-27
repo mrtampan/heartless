@@ -21,7 +21,7 @@ function makeEngine(dir, overrides = {}) {
     maxPosition: 2,
     minTokenAge: 30,
     maxTokenAge: 3600,
-    minDeploySol: 5,
+    minLiquiditySol: 5,
     minSolToOpen: 0.1,
     gasReserve: 0.05,
     minTargetBuySol: 0.1,
@@ -116,7 +116,7 @@ test('ignores backfill events and target buys below 0.1 SOL', async () => {
   assert.equal(notifications.length, 0);
 });
 
-test('enforces minTokenAge, maxTokenAge, minDeploySol, maxPosition, and gasReserve', async () => {
+test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasReserve', async () => {
   const dir = makeTempDir();
   const { engine } = makeEngine(dir, {
     copyConfig: { maxPosition: 1, dryrunInitialSol: 0.2 },
@@ -130,7 +130,7 @@ test('enforces minTokenAge, maxTokenAge, minDeploySol, maxPosition, and gasReser
 
   assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'TooYoung' }))).reason, 'min_token_age');
   assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'TooOld' }))).reason, 'max_token_age');
-  assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'LowDeploy' }))).reason, 'min_deploy_sol');
+  assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'LowDeploy' }))).reason, 'min_liquidity_sol');
 
   // Valid buy succeeds (balance 0.2 -> ~0.1 left, openPositions = 1)
   const okBuy = await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'ValidMint1' }));
