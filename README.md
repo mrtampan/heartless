@@ -8,7 +8,7 @@ Monitor tracked Solana wallets from `wallets.json` over WebSocket and automatica
 - If the primary RPC fails, the tracker switches to the fallback RPC and resubscribes to tracked wallets. It probes the primary HTTP RPC every 30 seconds and switches back after two consecutive successful checks.
 - Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minLiquiditySol`, `minSolToOpen`, and `gasReserve`.
 - Proportional copytrade **SELL** matching the target wallet's sold percentage (`100%` on full exit).
-- Raw tracker notifications are disabled by default — Telegram alerts are sent only on copytrade **BUY** and **SELL**, plus the **08:10 WIB Morning Report PnL**.
+- Raw tracker notifications are disabled by default. Telegram sends copytrade **BUY**, **SELL**, and **SKIP** alerts for live-feed signals, plus the **08:10 WIB Morning Report PnL**.
 - Persists transactions, positions, dryrun balance, and pending live-feed SELL signals in `state.json`. Pending sells resume after restart. For live swaps, the signed transaction is saved before broadcast so the tracker can check its signature before retrying.
 - Saves complete token market & on-chain details for every bought token in `lesson.json` for post-trade analysis.
 

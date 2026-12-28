@@ -105,7 +105,7 @@ test('disables raw solana-trade-tracker notifications by default and sets 08:10 
   assert.equal(config.telegram.morningBriefingTime, '08:10');
 });
 
-test('ignores backfill events and target buys below 0.1 SOL', async () => {
+test('ignores backfill events and notifies Telegram when a target buy is below 0.1 SOL', async () => {
   const dir = makeTempDir();
   const { engine, notifications } = makeEngine(dir);
 
@@ -117,12 +117,14 @@ test('ignores backfill events and target buys below 0.1 SOL', async () => {
   assert.equal(r2.action, 'SKIP');
   assert.equal(r2.reason, 'target_buy_below_0.1_sol');
 
-  assert.equal(notifications.length, 0);
+  assert.equal(notifications.length, 1);
+  assert.match(notifications[0], /COPYTRADE SKIP BUY TRENCH/);
+  assert.match(notifications[0], /Target buy 0\.09 SOL &lt; minTargetBuySol 0\.1 SOL/);
 });
 
 test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasReserve', async () => {
   const dir = makeTempDir();
-  const { engine } = makeEngine(dir, {
+  const { engine, notifications } = makeEngine(dir, {
     copyConfig: { maxPosition: 1, dryrunInitialSol: 0.2 },
     fetchTokenDetailsFn: async (mint) => {
       if (mint === 'TooYoung') return { mint, tokenAgeSeconds: 10, deploySol: 10 };
@@ -138,7 +140,10 @@ test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasRe
   assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'LowDeploy' }))).reason, 'min_liquidity_sol');
 
   engine.copyConfig.minTokenAge = 0;
-  assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'UnknownAge' }))).reason, 'max_token_age');
+  const unknownAge = await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'UnknownAge', tokenSymbol: 'NORUSH<&>' }));
+  assert.equal(unknownAge.reason, 'max_token_age');
+  assert.match(notifications.at(-1), /COPYTRADE SKIP BUY NORUSH&lt;&amp;&gt;/);
+  assert.match(notifications.at(-1), /token age unavailable \(maxTokenAge=1h\)/);
 
   // A token exactly one hour old passes maxTokenAge=1.
   const okBuy = await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'ValidMint1' }));
@@ -476,7 +481,7 @@ test('does not sell positions opened in another mode', async () => {
   assert.equal(buy.action, 'BUY');
 
   let sellCalled = false;
-  const liveEngine = makeEngine(dir, {
+  const { engine: liveEngine, notifications } = makeEngine(dir, {
     copyConfig: { mode: 'live' },
     executeSellFn: async ({ tokenAmount, tokenMint }) => {
       sellCalled = true;
@@ -489,7 +494,7 @@ test('does not sell positions opened in another mode', async () => {
         feeSol: 0.000005,
       };
     },
-  }).engine;
+  });
 
   const sell = await liveEngine.handleTradeEvent({
     type: 'SELL',
@@ -505,6 +510,7 @@ test('does not sell positions opened in another mode', async () => {
 
   assert.equal(sell.action, 'SKIP');
   assert.equal(sell.reason, 'mode_mismatch');
+  assert.match(notifications[0], /COPYTRADE SKIP SELL TRENCH/);
   assert.equal(sellCalled, false);
   assert.equal(liveEngine.getStatusSummary().openCount, 0);
   assert.equal(dryEngine.getStatusSummary().openCount, 1);

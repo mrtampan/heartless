@@ -398,7 +398,7 @@ export class TradeTracker {
     if (this.copytrade && event.type !== 'SELL') {
       if (event.type === 'BUY' && !isBackfill &&
           Object.values(this.state.pendingSells ?? {}).some(job => job.event.tokenMint === event.tokenMint)) {
-        console.log(`[copytrade] SKIP BUY ${event.tokenMint}: pending SELL`);
+        await this.copytrade.skipTrade(event, 'pending_sell', 'A SELL for this token is pending');
         return;
       }
       await this.copytrade.handleTradeEvent(event, { isBackfill }).catch((err) => {

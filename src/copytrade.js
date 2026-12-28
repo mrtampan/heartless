@@ -131,15 +131,35 @@ export class CopytradeEngine {
     }
   }
 
+  async skipTrade(event, reason, details) {
+    const tokenLabel = event.tokenSymbol || short(event.tokenMint);
+    const mode = this.copyConfig.mode.toUpperCase();
+    console.log(`[copytrade] SKIP ${event.type} ${tokenLabel}: ${details}`);
+    const message = [
+      `<b>[${mode}] COPYTRADE SKIP ${event.type} ${esc(tokenLabel)}</b>`,
+      `Reason: ${esc(details)}`,
+      `Mint: <code>${esc(event.tokenMint)}</code>`,
+      event.walletName || event.wallet ? `Source: ${esc(event.walletName || event.wallet)}` : null,
+    ].filter(Boolean).join("\n");
+
+    try {
+      await this.notifyFn(message);
+    } catch (error) {
+      console.warn(`[copytrade] Could not notify Telegram of skipped ${event.type}: ${error.message}`);
+    }
+    return { action: "SKIP", reason };
+  }
+
   async processBuySignal(event) {
     if (event.quoteSymbol !== "SOL") {
-      return { action: "SKIP", reason: "non_sol_quote" };
+      return this.skipTrade(event, "non_sol_quote", `Target quote is ${event.quoteSymbol || "unknown"} (requires SOL)`);
     }
     if ((event.quoteAmount ?? 0) < this.copyConfig.minTargetBuySol) {
-      return {
-        action: "SKIP",
-        reason: `target_buy_below_${this.copyConfig.minTargetBuySol}_sol`,
-      };
+      return this.skipTrade(
+        event,
+        `target_buy_below_${this.copyConfig.minTargetBuySol}_sol`,
+        `Target buy ${event.quoteAmount ?? 0} SOL < minTargetBuySol ${this.copyConfig.minTargetBuySol} SOL`,
+      );
     }
 
     const cs = this.copyState;
@@ -147,17 +167,14 @@ export class CopytradeEngine {
       !this.copyConfig.allowMultipleBuysPerToken &&
       cs.openPositions[event.tokenMint]
     ) {
-      return { action: "SKIP", reason: "already_in_position" };
+      return this.skipTrade(event, "already_in_position", "A position for this token is already open");
     }
 
     const openCount = Object.values(cs.openPositions).filter(
       (position) => position.mode === this.copyConfig.mode,
     ).length;
     if (openCount >= this.copyConfig.maxPosition) {
-      console.log(
-        `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: maxPosition (${openCount}/${this.copyConfig.maxPosition})`,
-      );
-      return { action: "SKIP", reason: "max_position_reached" };
+      return this.skipTrade(event, "max_position_reached", `maxPosition (${openCount}/${this.copyConfig.maxPosition})`);
     }
 
     const solBalance = await this.getAvailableSol();
@@ -166,10 +183,10 @@ export class CopytradeEngine {
       availableAfterReserve < this.copyConfig.minSolToOpen ||
       availableAfterReserve < this.copyConfig.buyAmountSol
     ) {
-      console.log(
-        `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: insufficient SOL (bal=${solBalance.toFixed(4)}, reserve=${this.copyConfig.gasReserve})`,
+      return this.skipTrade(
+        event, "insufficient_sol",
+        `Insufficient SOL (balance=${solBalance.toFixed(4)}, reserve=${this.copyConfig.gasReserve})`,
       );
-      return { action: "SKIP", reason: "insufficient_sol" };
     }
 
     const solUsd = await this.solPriceFn();
@@ -180,29 +197,22 @@ export class CopytradeEngine {
         tokenInfo.tokenAgeSeconds == null ||
         tokenInfo.tokenAgeSeconds < this.copyConfig.minTokenAge
       ) {
-        console.log(
-          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s < minTokenAge=${this.copyConfig.minTokenAge}s`,
-        );
-        return { action: "SKIP", reason: "min_token_age" };
+        const age = tokenInfo.tokenAgeSeconds == null
+          ? "token age unavailable"
+          : `age=${tokenInfo.tokenAgeSeconds}s`;
+        return this.skipTrade(event, "min_token_age", `${age} (minTokenAge=${this.copyConfig.minTokenAge}s)`);
       }
     }
 
     const maxTokenAgeHours = this.copyConfig.maxTokenAge;
     if (maxTokenAgeHours > 0) {
-      const tokenLabel = event.tokenSymbol || short(event.tokenMint);
       if (!Number.isFinite(tokenInfo.tokenAgeSeconds)) {
-        console.log(
-          `[copytrade] SKIP BUY ${tokenLabel}: token age unavailable (maxTokenAge=${maxTokenAgeHours}h)`,
-        );
-        return { action: "SKIP", reason: "max_token_age" };
+        return this.skipTrade(event, "max_token_age", `token age unavailable (maxTokenAge=${maxTokenAgeHours}h)`);
       }
 
       const tokenAgeHours = tokenInfo.tokenAgeSeconds / 3600;
       if (tokenAgeHours > maxTokenAgeHours) {
-        console.log(
-          `[copytrade] SKIP BUY ${tokenLabel}: age=${fmtNum(tokenAgeHours)}h > maxTokenAge=${maxTokenAgeHours}h`,
-        );
-        return { action: "SKIP", reason: "max_token_age" };
+        return this.skipTrade(event, "max_token_age", `age=${fmtNum(tokenAgeHours)}h > maxTokenAge=${maxTokenAgeHours}h`);
       }
     }
 
@@ -211,10 +221,10 @@ export class CopytradeEngine {
         tokenInfo.deploySol == null ||
         tokenInfo.deploySol < this.copyConfig.minLiquiditySol
       ) {
-        console.log(
-          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: deploySol=${tokenInfo.deploySol} < minLiquiditySol=${this.copyConfig.minLiquiditySol}`,
-        );
-        return { action: "SKIP", reason: "min_liquidity_sol" };
+        const liquidity = tokenInfo.deploySol == null
+          ? "token liquidity unavailable"
+          : `liquidity=${tokenInfo.deploySol} SOL`;
+        return this.skipTrade(event, "min_liquidity_sol", `${liquidity} (minLiquiditySol=${this.copyConfig.minLiquiditySol} SOL)`);
       }
     }
 
@@ -339,13 +349,14 @@ export class CopytradeEngine {
     const cs = this.copyState;
     const position = cs.openPositions[event.tokenMint];
     if (!position) {
-      return { action: "SKIP", reason: "no_open_position" };
+      return this.skipTrade(event, "no_open_position", "No open position for this token");
     }
     if (position.mode !== this.copyConfig.mode) {
-      console.log(
-        `[copytrade] SKIP SELL ${position.symbol || short(event.tokenMint)}: position mode ${position.mode || "unknown"} != ${this.copyConfig.mode}`,
+      return this.skipTrade(
+        { ...event, tokenSymbol: event.tokenSymbol || position.symbol },
+        "mode_mismatch",
+        `Position mode ${position.mode || "unknown"} differs from bot mode ${this.copyConfig.mode}`,
       );
-      return { action: "SKIP", reason: "mode_mismatch" };
     }
 
     const rawPct =
@@ -359,7 +370,7 @@ export class CopytradeEngine {
         : position.remainingTokens * (rawPct / 100);
 
     if (tokensToSell <= 0) {
-      return { action: "SKIP", reason: "zero_remaining_tokens" };
+      return this.skipTrade(event, "zero_remaining_tokens", "No remaining tokens to sell");
     }
 
     const solUsd = await this.solPriceFn();
