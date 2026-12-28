@@ -23,7 +23,7 @@ function makeEngine(dir, overrides = {}) {
     mode: 'dryrun',
     maxPosition: 2,
     minTokenAge: 30,
-    maxTokenAge: 3600,
+    maxTokenAge: 1,
     minLiquiditySol: 5,
     minSolToOpen: 0.1,
     gasReserve: 0.05,
@@ -126,9 +126,10 @@ test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasRe
     copyConfig: { maxPosition: 1, dryrunInitialSol: 0.2 },
     fetchTokenDetailsFn: async (mint) => {
       if (mint === 'TooYoung') return { mint, tokenAgeSeconds: 10, deploySol: 10 };
-      if (mint === 'TooOld') return { mint, tokenAgeSeconds: 5000, deploySol: 10 };
+      if (mint === 'TooOld') return { mint, tokenAgeSeconds: 3601, deploySol: 10 };
       if (mint === 'LowDeploy') return { mint, tokenAgeSeconds: 120, deploySol: 2 };
-      return { mint, tokenAgeSeconds: 120, deploySol: 10 };
+      if (mint === 'UnknownAge') return { mint, tokenAgeSeconds: null, deploySol: 10 };
+      return { mint, tokenAgeSeconds: 3600, deploySol: 10 };
     },
   });
 
@@ -136,7 +137,10 @@ test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasRe
   assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'TooOld' }))).reason, 'max_token_age');
   assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'LowDeploy' }))).reason, 'min_liquidity_sol');
 
-  // Valid buy succeeds (balance 0.2 -> ~0.1 left, openPositions = 1)
+  engine.copyConfig.minTokenAge = 0;
+  assert.equal((await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'UnknownAge' }))).reason, 'max_token_age');
+
+  // A token exactly one hour old passes maxTokenAge=1.
   const okBuy = await engine.handleTradeEvent(makeBuyEvent({ tokenMint: 'ValidMint1' }));
   assert.equal(okBuy.action, 'BUY');
 

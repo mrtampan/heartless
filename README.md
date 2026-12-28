@@ -30,7 +30,7 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `PRIVATE_KEY` if 
 - `mode`: `"dryrun"` or `"live"`
 - `maxPosition`: maximum concurrent open positions
 - `minTokenAge`: minimum token age in seconds (`0` = disabled)
-- `maxTokenAge`: maximum token age in seconds (`0` = disabled)
+- `maxTokenAge`: maximum token age in hours (`168` = 7 days, `0` = disabled). When enabled, a missing token age skips the buy. If migrating a previous limit in seconds, divide it by 3600 to retain the same duration.
 - `minLiquiditySol`: minimum estimated pool liquidity in SOL required for a copy-buy (`0` = disabled)
 - `minSolToOpen`: minimum available SOL (above `gasReserve`) required to open a position
 - `gasReserve`: SOL reserved for transaction fees

@@ -187,13 +187,20 @@ export class CopytradeEngine {
       }
     }
 
-    if (this.copyConfig.maxTokenAge > 0) {
-      if (
-        tokenInfo.tokenAgeSeconds == null ||
-        tokenInfo.tokenAgeSeconds > this.copyConfig.maxTokenAge
-      ) {
+    const maxTokenAgeHours = this.copyConfig.maxTokenAge;
+    if (maxTokenAgeHours > 0) {
+      const tokenLabel = event.tokenSymbol || short(event.tokenMint);
+      if (!Number.isFinite(tokenInfo.tokenAgeSeconds)) {
         console.log(
-          `[copytrade] SKIP BUY ${event.tokenSymbol || short(event.tokenMint)}: age=${tokenInfo.tokenAgeSeconds}s > maxTokenAge=${this.copyConfig.maxTokenAge}s`,
+          `[copytrade] SKIP BUY ${tokenLabel}: token age unavailable (maxTokenAge=${maxTokenAgeHours}h)`,
+        );
+        return { action: "SKIP", reason: "max_token_age" };
+      }
+
+      const tokenAgeHours = tokenInfo.tokenAgeSeconds / 3600;
+      if (tokenAgeHours > maxTokenAgeHours) {
+        console.log(
+          `[copytrade] SKIP BUY ${tokenLabel}: age=${fmtNum(tokenAgeHours)}h > maxTokenAge=${maxTokenAgeHours}h`,
         );
         return { action: "SKIP", reason: "max_token_age" };
       }
