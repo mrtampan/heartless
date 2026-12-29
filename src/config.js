@@ -29,6 +29,7 @@ if (rawMode !== 'dryrun' && rawMode !== 'live') {
   throw new Error('user-config.json mode must be "dryrun" or "live"');
 }
 
+export const DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES = 24 * 60;
 export const ROOT_DIR = ROOT;
 export const paths = {
   root: ROOT,
@@ -78,6 +79,7 @@ export const config = {
     buyAmountSol: Math.max(0.001, num(copyFileConfig.buyAmountSol, 0.1)),
     slippageBps: Math.max(10, num(copyFileConfig.slippageBps, 500)),
     dryrunInitialSol: Math.max(0, num(copyFileConfig.dryrunInitialSol, 10)),
+    cooldownbuytokenminutes: Math.max(0, num(copyFileConfig.cooldownbuytokenminutes, DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES)),
     allowMultipleBuysPerToken: bool(copyFileConfig.allowMultipleBuysPerToken, false),
   },
 };

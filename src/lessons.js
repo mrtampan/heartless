@@ -40,6 +40,19 @@ export function recordLessonBuy(filePath, {
   tokenSnapshot,
 }) {
   const data = loadLessons(filePath);
+  const existing = data.lessons.find(lesson =>
+    lesson.id === positionId && lesson.mode === mode && lesson.status === 'OPEN',
+  );
+  if (existing) {
+    existing.entry.solSpent += entrySol;
+    existing.entry.tokensReceived += entryTokens;
+    existing.entry.entryPriceSol = existing.entry.tokensReceived > 0
+      ? existing.entry.solSpent / existing.entry.tokensReceived
+      : null;
+    saveLessons(filePath, data);
+    return existing;
+  }
+
   const entryPriceSol = entryTokens > 0 ? entrySol / entryTokens : null;
   const lesson = {
     id: positionId,

@@ -257,9 +257,10 @@ export async function executeSellSwap({
   tokenInfo,
   position,
   preparedSwap,
+  legacyTokenAmount,
   onSwapPrepared,
 }) {
-  const rawAmount = BigInt(Math.floor(tokenAmount * 10 ** decimals));
+  const rawAmount = BigInt(Math.round(tokenAmount * 10 ** decimals));
   if (rawAmount <= 0n) throw new Error('Token amount too small to sell');
 
   if (mode === 'dryrun') {
@@ -316,6 +317,7 @@ export async function executeSellSwap({
       preparedAtSlot,
       wallet,
       outAmount: quote.outAmount,
+      tokenAmount,
     };
     await onSwapPrepared?.(swap);
     txSignature = await sendPreparedSwap(connection, swap);
@@ -332,7 +334,7 @@ export async function executeSellSwap({
     ok: true,
     simulated: false,
     txSignature,
-    tokensSold: tokenAmount,
+    tokensSold: swap.tokenAmount ?? legacyTokenAmount ?? tokenAmount,
     solReceived,
     feeSol: 0.000005,
   };

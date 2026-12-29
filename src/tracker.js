@@ -156,7 +156,7 @@ export class TradeTracker {
       const pendingSells = { ...this.state.pendingSells };
       if (this.copytrade && !isBackfill) {
         for (const event of events) {
-          if (event.type !== 'SELL' || !this.passesTradeFilter(event)) continue;
+          if (event.type !== 'SELL') continue;
           const id = `${k}:${event.tokenMint}`;
           pendingSells[id] ??= { event, mode: this.copytrade.copyConfig.mode };
         }

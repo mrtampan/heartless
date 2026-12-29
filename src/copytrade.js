@@ -1,4 +1,4 @@
-import { config, paths } from "./config.js";
+import { config, DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES, paths } from "./config.js";
 import { loadState, saveState, briefingDay } from "./monitoring.js";
 import { fetchTokenDetails } from "./token-info.js";
 import { recordLessonBuy, recordLessonSell } from "./lessons.js";
@@ -163,9 +163,26 @@ export class CopytradeEngine {
     }
 
     const cs = this.copyState;
+    const cooldownMinutes =
+      this.copyConfig.cooldownbuytokenminutes ?? DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES;
+    if (cooldownMinutes > 0) {
+      const lastExit = cs.closedPositions.findLast(
+        (position) => position.tokenMint === event.tokenMint && position.mode === this.copyConfig.mode,
+      );
+      if (lastExit) {
+        const remainingMs = lastExit.closedAtMs + cooldownMinutes * 60_000 - Date.now();
+        if (remainingMs > 0) {
+          return this.skipTrade(
+            event, "token_buy_cooldown",
+            "Token buy cooldown: " + Math.ceil(remainingMs / 60_000) + " minute(s) remaining",
+          );
+        }
+      }
+    }
+    const existingPosition = cs.openPositions[event.tokenMint];
     if (
-      !this.copyConfig.allowMultipleBuysPerToken &&
-      cs.openPositions[event.tokenMint]
+      existingPosition &&
+      (!this.copyConfig.allowMultipleBuysPerToken || existingPosition.mode !== this.copyConfig.mode)
     ) {
       return this.skipTrade(event, "already_in_position", "A position for this token is already open");
     }
@@ -242,12 +259,17 @@ export class CopytradeEngine {
 
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
-    const positionId = `${event.tokenMint}:${nowMs}`;
+    const positionId = existingPosition?.id ?? `${event.tokenMint}:${nowMs}`;
     const symbol = event.tokenSymbol || tokenInfo.symbol || null;
     const name =
       event.tokenName || tokenInfo.name || symbol || short(event.tokenMint);
 
-    const newPosition = {
+    const newPosition = existingPosition ? {
+      ...existingPosition,
+      entrySol: existingPosition.entrySol + swapResult.solSpent,
+      entryTokens: existingPosition.entryTokens + swapResult.tokensReceived,
+      remainingTokens: existingPosition.remainingTokens + swapResult.tokensReceived,
+    } : {
       id: positionId,
       tokenMint: event.tokenMint,
       symbol,
@@ -339,14 +361,15 @@ export class CopytradeEngine {
   }
 
   async processSellSignal(event, { pendingSell, onSwapPrepared } = {}) {
-    if (pendingSell && this.copyState.trades.some(trade =>
+    const cs = this.copyState;
+    const recordedSells = pendingSell ? cs.trades.filter(trade =>
       trade.type === "SELL" && trade.mode === pendingSell.mode &&
       trade.tokenMint === event.tokenMint && trade.sourceWallet === event.wallet &&
       trade.sourceTxSignature === event.signature
-    )) {
+    ) : [];
+    if (recordedSells.some(trade => trade.closed)) {
       return { action: "SKIP", reason: "sell_already_recorded" };
     }
-    const cs = this.copyState;
     const position = cs.openPositions[event.tokenMint];
     if (!position) {
       return this.skipTrade(event, "no_open_position", "No open position for this token");
@@ -359,15 +382,21 @@ export class CopytradeEngine {
       );
     }
 
-    const rawPct =
-      event.soldAll || (event.soldPercent != null && event.soldPercent >= 99.5)
+    const tokensToSell = position.remainingTokens;
+    const savedSwap = pendingSell?.swap;
+    const preparedSwap = recordedSells.some(trade => trade.txSignature === savedSwap?.signature)
+      ? undefined
+      : savedSwap;
+    const decimals = position.decimals ?? 6;
+    const tokenScale = 10 ** decimals;
+    let legacyTokenAmount;
+    if (preparedSwap && preparedSwap.tokenAmount == null) {
+      // Recover the amount encoded by older signed partial swaps before selling the remainder.
+      const targetPercent = event.soldAll || event.soldPercent >= 99.5
         ? 100
         : Math.min(100, Math.max(0.01, event.soldPercent ?? 100));
-
-    const tokensToSell =
-      rawPct >= 100
-        ? position.remainingTokens
-        : position.remainingTokens * (rawPct / 100);
+      legacyTokenAmount = Math.floor(tokensToSell * (targetPercent / 100) * tokenScale) / tokenScale;
+    }
 
     if (tokensToSell <= 0) {
       return this.skipTrade(event, "zero_remaining_tokens", "No remaining tokens to sell");
@@ -382,21 +411,25 @@ export class CopytradeEngine {
       keypair: this.keypair,
       tokenMint: event.tokenMint,
       tokenAmount: tokensToSell,
-      decimals: position.decimals ?? 6,
+      decimals,
       slippageBps: this.copyConfig.slippageBps,
       tokenInfo,
       position,
-      preparedSwap: pendingSell?.swap,
+      preparedSwap,
+      legacyTokenAmount,
       onSwapPrepared,
     });
 
     const nowIso = new Date().toISOString();
     const nowMs = Date.now();
-    const remainingTokens =
-      rawPct >= 100 ? 0 : Math.max(0, position.remainingTokens - tokensToSell);
-    const closed = rawPct >= 100 || remainingTokens <= 0;
+    const tokensSold = swapResult.tokensSold ?? tokensToSell;
+    const remainingTokens = Math.max(
+      0, Math.round((tokensToSell - tokensSold) * tokenScale) / tokenScale,
+    );
+    const closed = remainingTokens === 0;
+    const sellPercent = closed ? 100 : (tokensSold / tokensToSell) * 100;
 
-    const totalSoldTokens = position.totalSoldTokens + tokensToSell;
+    const totalSoldTokens = position.totalSoldTokens + tokensSold;
     const totalSolReceived = Number(
       (position.totalSolReceived + swapResult.solReceived).toFixed(9),
     );
@@ -421,8 +454,8 @@ export class CopytradeEngine {
         ...position.exits,
         {
           soldAt: nowIso,
-          sellPercent: rawPct,
-          tokensSold: tokensToSell,
+          sellPercent,
+          tokensSold,
           solReceived: swapResult.solReceived,
           txSignature: swapResult.txSignature,
         },
@@ -437,10 +470,10 @@ export class CopytradeEngine {
       tokenMint: event.tokenMint,
       symbol: position.symbol,
       name: position.name,
-      sellPercent: rawPct,
+      sellPercent,
       closed,
       solAmount: swapResult.solReceived,
-      tokenAmount: tokensToSell,
+      tokenAmount: tokensSold,
       solPriceUsd: solUsd,
       usdValue: swapResult.solReceived * solUsd,
       realizedPnlSol,
@@ -489,20 +522,21 @@ export class CopytradeEngine {
       positionId: position.id,
       tokenMint: event.tokenMint,
       soldAt: nowIso,
-      sellPercent: rawPct,
-      tokensSold: tokensToSell,
+      sellPercent,
+      tokensSold,
       solReceived: swapResult.solReceived,
       txSignature: swapResult.txSignature,
       closed,
     });
 
     console.log(
-      `[copytrade:${this.copyConfig.mode.toUpperCase()}] SELL ${position.symbol || short(event.tokenMint)} | ${rawPct.toFixed(1)}% -> ${fmtNum(swapResult.solReceived, 4)} SOL | PnL: ${realizedPnlSol >= 0 ? "+" : ""}${fmtNum(realizedPnlSol, 4)} SOL (${realizedPnlPercent}%)`,
+      `[copytrade:${this.copyConfig.mode.toUpperCase()}] SELL ${position.symbol || short(event.tokenMint)} | ${sellPercent.toFixed(1)}% -> ${fmtNum(swapResult.solReceived, 4)} SOL | PnL: ${realizedPnlSol >= 0 ? "+" : ""}${fmtNum(realizedPnlSol, 4)} SOL (${realizedPnlPercent}%)`,
     );
     await this.notifyFn(
       this.formatSellNotification(tradeRecord, updatedPosition),
     );
 
+    if (!closed) return this.processSellSignal(event, { pendingSell, onSwapPrepared });
     return { action: "SELL", trade: tradeRecord, position: updatedPosition };
   }
 

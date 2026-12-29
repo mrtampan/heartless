@@ -10,5 +10,6 @@
   "minTargetBuySol": 0.1,
   "slippageBps": 500,
   "dryrunInitialSol": 10,
+  "cooldownbuytokenminutes": 1440,
   "morningBriefingTime": "08:10"
 }

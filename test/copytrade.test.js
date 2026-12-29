@@ -159,7 +159,7 @@ test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasRe
   assert.equal(blockedGas.reason, 'insufficient_sol');
 });
 
-test('buys on >= 0.1 SOL, sells proportionally, and persists state.json + lesson.json', async () => {
+test('buys on >= 0.1 SOL, fully exits on a partial target sell and persists the cooldown', async () => {
   const dir = makeTempDir();
   const { engine, notifications, statePath, lessonsPath } = makeEngine(dir);
 
@@ -179,51 +179,116 @@ test('buys on >= 0.1 SOL, sells proportionally, and persists state.json + lesson
   assert.equal(lessons.lessons[0].tokenSnapshot.deploySol, 15);
   assert.equal(lessons.lessons[0].tokenSnapshot.tokenAgeSeconds, 120);
 
-  // 2. Partial SELL (50%)
-  const sell50 = await engine.handleTradeEvent({
+  const sell = await engine.handleTradeEvent({
+    ...makeBuyEvent(),
     type: 'SELL',
-    tokenMint: buyRes.position.tokenMint,
-    tokenSymbol: 'TRENCH',
     soldPercent: 50,
     soldAll: false,
-    wallet: 'Wallet1111111111111111111111111111111111111',
-    walletName: 'Whale 1',
     signature: 'sig-sell-1',
-    timestamp: Date.now(),
   });
-  assert.equal(sell50.action, 'SELL');
-  assert.equal(sell50.trade.tokenAmount, 500);
-  assert.equal(sell50.trade.closed, false);
-  assert.equal(notifications.length, 2);
-  assert.match(notifications[1], /Sold Portion: 50\.00%/);
-
-  // 3. Full SELL (100% of remaining)
-  const sell100 = await engine.handleTradeEvent({
-    type: 'SELL',
-    tokenMint: buyRes.position.tokenMint,
-    tokenSymbol: 'TRENCH',
-    soldPercent: 100,
-    soldAll: true,
-    wallet: 'Wallet1111111111111111111111111111111111111',
-    walletName: 'Whale 1',
-    signature: 'sig-sell-2',
-    timestamp: Date.now(),
-  });
-  assert.equal(sell100.action, 'SELL');
-  assert.equal(sell100.trade.tokenAmount, 500);
-  assert.equal(sell100.trade.closed, true);
-  assert.equal(notifications.length, 3);
-  assert.match(notifications[2], /FULL EXIT/);
+  assert.equal(sell.action, 'SELL');
+  assert.equal(sell.trade.tokenAmount, 1000);
+  assert.equal(sell.trade.closed, true);
+  assert.match(notifications[1], /FULL EXIT/);
 
   state = loadState(statePath);
   assert.equal(Object.keys(state.copytrade.openPositions).length, 0);
   assert.equal(state.copytrade.closedPositions.length, 1);
-  assert.equal(state.copytrade.trades.length, 3);
+  assert.equal(state.copytrade.trades.length, 2);
+
+  const restarted = makeEngine(dir).engine;
+  assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+  assert.equal((await restarted.handleTradeEvent(makeBuyEvent({ tokenMint: 'OtherMint' }))).action, 'BUY');
+
+  const originalNow = Date.now;
+  try {
+    const expiresAt = sell.position.closedAtMs + 1440 * 60_000;
+    Date.now = () => expiresAt - 1;
+    assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+    Date.now = () => expiresAt;
+    assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).action, 'BUY');
+  } finally {
+    Date.now = originalNow;
+  }
 
   lessons = loadLessons(lessonsPath);
   assert.equal(lessons.lessons[0].status, 'CLOSED');
-  assert.equal(lessons.lessons[0].exits.length, 2);
+  assert.equal(lessons.lessons[0].exits.length, 1);
   assert.equal(lessons.lessons[0].outcome, 'WIN');
+});
+
+test('uses the configured cooldown duration', async () => {
+  const { engine } = makeEngine(makeTempDir(), { copyConfig: { cooldownbuytokenminutes: 30 } });
+  const buy = makeBuyEvent();
+  await engine.handleTradeEvent(buy);
+  const sell = await engine.handleTradeEvent({ ...buy, type: 'SELL', signature: 'custom-cooldown' });
+  const expiresAt = sell.position.closedAtMs + 30 * 60_000;
+
+  const originalNow = Date.now;
+  try {
+    Date.now = () => expiresAt - 1;
+    assert.equal((await engine.handleTradeEvent(buy)).reason, 'token_buy_cooldown');
+    Date.now = () => expiresAt;
+    assert.equal((await engine.handleTradeEvent(buy)).action, 'BUY');
+  } finally {
+    Date.now = originalNow;
+  }
+});
+
+test('a target sell exits all copy-buys accumulated for the mint', async () => {
+  const { engine, lessonsPath } = makeEngine(makeTempDir(), {
+    copyConfig: { allowMultipleBuysPerToken: true },
+  });
+  const firstBuy = await engine.handleTradeEvent(makeBuyEvent());
+  const secondBuy = await engine.handleTradeEvent(makeBuyEvent({ signature: 'second-buy' }));
+  assert.equal(secondBuy.action, 'BUY');
+  assert.equal(secondBuy.position.id, firstBuy.position.id);
+  assert.equal(secondBuy.position.remainingTokens, 2000);
+
+  const sell = await engine.handleTradeEvent({
+    ...makeBuyEvent(),
+    type: 'SELL',
+    soldPercent: 1,
+    signature: 'sell-all',
+  });
+  assert.equal(sell.trade.tokenAmount, 2000);
+  assert.equal(sell.trade.closed, true);
+  const [lesson] = loadLessons(lessonsPath).lessons;
+  assert.equal(lesson.entry.tokensReceived, 2000);
+  assert.equal(lesson.status, 'CLOSED');
+});
+
+test('retries the remaining tokens after recovering a legacy partial sell', async () => {
+  const dir = makeTempDir();
+  const pendingSell = { mode: 'dryrun', swap: { signature: 'old-partial-swap' } };
+  const event = { ...makeBuyEvent(), type: 'SELL', soldPercent: 25, signature: 'old-signal' };
+  const { engine, statePath } = makeEngine(dir, {
+    executeSellFn: async ({ tokenAmount, preparedSwap, legacyTokenAmount }) => {
+      assert.equal(tokenAmount, preparedSwap ? 1000 : 750);
+      if (!preparedSwap) throw new Error('quote temporarily unavailable');
+      assert.equal(legacyTokenAmount, 250);
+      return { tokensSold: legacyTokenAmount, txSignature: preparedSwap.signature, solReceived: 0.05 };
+    },
+  });
+
+  await engine.handleTradeEvent(makeBuyEvent());
+  await assert.rejects(engine.handleTradeEvent(event, { pendingSell }), /quote temporarily unavailable/);
+  const state = loadState(statePath).copytrade;
+  assert.equal(state.openPositions[event.tokenMint].remainingTokens, 750);
+  assert.equal(state.closedPositions.length, 0);
+
+  const restarted = makeEngine(dir, {
+    executeSellFn: async ({ tokenAmount, preparedSwap }) => {
+      assert.equal(preparedSwap, undefined);
+      assert.equal(tokenAmount, 750);
+      return { tokensSold: tokenAmount, txSignature: 'remainder-swap', solReceived: 0.15 };
+    },
+  }).engine;
+  const result = await restarted.handleTradeEvent(event, { pendingSell });
+  assert.equal(result.position.totalSoldTokens, 1000);
+  assert.equal(result.trade.closed, true);
+  assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+  assert.equal((await restarted.handleTradeEvent(event, { pendingSell })).reason, 'sell_already_recorded');
 });
 
 test('live SELL retries temporary Jupiter preparation failures without resending after broadcast', async () => {
@@ -258,7 +323,7 @@ test('live SELL retries temporary Jupiter preparation failures without resending
 
   try {
     const { engine, statePath } = makeEngine(makeTempDir(), {
-      copyConfig: { mode: 'live' },
+      copyConfig: { mode: 'live', cooldownbuytokenminutes: 0 },
       keypair,
       executeSellFn: executeSellSwap,
     });
@@ -371,7 +436,13 @@ test('pending SELL survives restart, recovers a landed swap and applies it once'
   try {
     const tracker = makeTracker(engine);
     assert.equal((await engine.handleTradeEvent(makeBuyEvent())).action, 'BUY');
-    tracker.recordTransaction({ k: tracker.key(event.wallet, event.signature), wallet: event.wallet }, [event]);
+    const originalMinTradeUsd = config.minTradeUsd;
+    try {
+      config.minTradeUsd = event.amountUsd + 1;
+      tracker.recordTransaction({ k: tracker.key(event.wallet, event.signature), wallet: event.wallet }, [event]);
+    } finally {
+      config.minTradeUsd = originalMinTradeUsd;
+    }
     assert.ok(loadState(statePath).pendingSells[id]);
     assert.ok(loadState(statePath).seen.includes(tracker.key(event.wallet, event.signature)));
 
