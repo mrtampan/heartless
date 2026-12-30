@@ -1,4 +1,4 @@
-import { config, DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES, paths } from "./config.js";
+import { config, DEFAULT_REPEAT_BUY_COOLDOWN, paths } from "./config.js";
 import { loadState, saveState, briefingDay } from "./monitoring.js";
 import { fetchTokenDetails } from "./token-info.js";
 import { recordLessonBuy, recordLessonSell } from "./lessons.js";
@@ -10,6 +10,8 @@ import {
   loadKeypair,
 } from "./swap.js";
 import { sendHtml } from "./telegram.js";
+
+const MS_PER_HOUR = 3_600_000;
 
 function esc(value) {
   return String(value ?? "")
@@ -163,18 +165,24 @@ export class CopytradeEngine {
     }
 
     const cs = this.copyState;
-    const cooldownMinutes =
-      this.copyConfig.cooldownbuytokenminutes ?? DEFAULT_COOLDOWN_BUY_TOKEN_MINUTES;
-    if (cooldownMinutes > 0) {
-      const lastExit = cs.closedPositions.findLast(
-        (position) => position.tokenMint === event.tokenMint && position.mode === this.copyConfig.mode,
+    const { repeatBuyCooldownEnabled, repeatBuyCooldownTriggerCount, repeatBuyCooldownHours } = {
+      ...DEFAULT_REPEAT_BUY_COOLDOWN,
+      ...this.copyConfig,
+    };
+    if (repeatBuyCooldownEnabled && repeatBuyCooldownHours > 0) {
+      const cooldownMs = repeatBuyCooldownHours * MS_PER_HOUR;
+      const buys = cs.trades.filter((trade) =>
+        trade.type === "BUY" && trade.mode === this.copyConfig.mode && trade.tokenMint === event.tokenMint,
       );
-      if (lastExit) {
-        const remainingMs = lastExit.closedAtMs + cooldownMinutes * 60_000 - Date.now();
-        if (remainingMs > 0) {
+      const latestBuy = buys.at(-1);
+      if (latestBuy) {
+        const remainingMs = latestBuy.timestamp + cooldownMs - Date.now();
+        const windowStart = latestBuy.timestamp - cooldownMs;
+        if (remainingMs > 0 &&
+            buys.filter((trade) => trade.timestamp > windowStart).length >= repeatBuyCooldownTriggerCount) {
           return this.skipTrade(
             event, "token_buy_cooldown",
-            "Token buy cooldown: " + Math.ceil(remainingMs / 60_000) + " minute(s) remaining",
+            `Token buy cooldown: up to ${Math.ceil(remainingMs / MS_PER_HOUR)} hour(s) remaining`,
           );
         }
       }

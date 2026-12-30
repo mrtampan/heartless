@@ -159,7 +159,7 @@ test('enforces minTokenAge, maxTokenAge, minLiquiditySol, maxPosition, and gasRe
   assert.equal(blockedGas.reason, 'insufficient_sol');
 });
 
-test('buys on >= 0.1 SOL, fully exits on a partial target sell and persists the cooldown', async () => {
+test('buys on >= 0.1 SOL, fully exits on a partial target sell and persists the repeat-buy cooldown', async () => {
   const dir = makeTempDir();
   const { engine, notifications, statePath, lessonsPath } = makeEngine(dir);
 
@@ -197,16 +197,23 @@ test('buys on >= 0.1 SOL, fully exits on a partial target sell and persists the 
   assert.equal(state.copytrade.trades.length, 2);
 
   const restarted = makeEngine(dir).engine;
-  assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
-  assert.equal((await restarted.handleTradeEvent(makeBuyEvent({ tokenMint: 'OtherMint' }))).action, 'BUY');
+  const secondBuy = await restarted.handleTradeEvent(makeBuyEvent({ signature: 'sig-buy-2' }));
+  assert.equal(secondBuy.action, 'BUY');
+  assert.equal((await restarted.handleTradeEvent({
+    ...makeBuyEvent(), type: 'SELL', signature: 'sig-sell-2',
+  })).action, 'SELL');
+
+  const afterSecondExit = makeEngine(dir).engine;
+  assert.equal((await afterSecondExit.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+  assert.equal((await afterSecondExit.handleTradeEvent(makeBuyEvent({ tokenMint: 'OtherMint' }))).action, 'BUY');
 
   const originalNow = Date.now;
   try {
-    const expiresAt = sell.position.closedAtMs + 1440 * 60_000;
+    const expiresAt = secondBuy.trade.timestamp + 24 * 3_600_000;
     Date.now = () => expiresAt - 1;
-    assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+    assert.equal((await afterSecondExit.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
     Date.now = () => expiresAt;
-    assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).action, 'BUY');
+    assert.equal((await afterSecondExit.handleTradeEvent(makeBuyEvent())).action, 'BUY');
   } finally {
     Date.now = originalNow;
   }
@@ -217,15 +224,28 @@ test('buys on >= 0.1 SOL, fully exits on a partial target sell and persists the 
   assert.equal(lessons.lessons[0].outcome, 'WIN');
 });
 
-test('uses the configured cooldown duration', async () => {
-  const { engine } = makeEngine(makeTempDir(), { copyConfig: { cooldownbuytokenminutes: 30 } });
+test('uses the configured buy threshold and cooldown in hours', async () => {
+  const { engine, notifications } = makeEngine(makeTempDir(), {
+    copyConfig: {
+      allowMultipleBuysPerToken: true,
+      repeatBuyCooldownTriggerCount: 3,
+      repeatBuyCooldownHours: 3,
+    },
+  });
   const buy = makeBuyEvent();
-  await engine.handleTradeEvent(buy);
-  const sell = await engine.handleTradeEvent({ ...buy, type: 'SELL', signature: 'custom-cooldown' });
-  const expiresAt = sell.position.closedAtMs + 30 * 60_000;
-
   const originalNow = Date.now;
+  const firstBuyAt = originalNow();
+  Date.now = () => firstBuyAt;
   try {
+    assert.equal((await engine.handleTradeEvent(buy)).action, 'BUY');
+    Date.now = () => firstBuyAt + 3_600_000;
+    assert.equal((await engine.handleTradeEvent(makeBuyEvent({ signature: 'custom-buy-2' }))).action, 'BUY');
+    Date.now = () => firstBuyAt + 2 * 3_600_000;
+    const thirdBuy = await engine.handleTradeEvent(makeBuyEvent({ signature: 'custom-buy-3' }));
+    assert.equal(thirdBuy.action, 'BUY');
+    assert.equal((await engine.handleTradeEvent(buy)).reason, 'token_buy_cooldown');
+    assert.match(notifications.at(-1), /3 hour\(s\) remaining/);
+    const expiresAt = thirdBuy.trade.timestamp + 3 * 3_600_000;
     Date.now = () => expiresAt - 1;
     assert.equal((await engine.handleTradeEvent(buy)).reason, 'token_buy_cooldown');
     Date.now = () => expiresAt;
@@ -287,7 +307,7 @@ test('retries the remaining tokens after recovering a legacy partial sell', asyn
   const result = await restarted.handleTradeEvent(event, { pendingSell });
   assert.equal(result.position.totalSoldTokens, 1000);
   assert.equal(result.trade.closed, true);
-  assert.equal((await restarted.handleTradeEvent(makeBuyEvent())).reason, 'token_buy_cooldown');
+  assert.equal((await restarted.handleTradeEvent(makeBuyEvent({ signature: 'buy-after-recovery' }))).action, 'BUY');
   assert.equal((await restarted.handleTradeEvent(event, { pendingSell })).reason, 'sell_already_recorded');
 });
 
@@ -323,7 +343,7 @@ test('live SELL retries temporary Jupiter preparation failures without resending
 
   try {
     const { engine, statePath } = makeEngine(makeTempDir(), {
-      copyConfig: { mode: 'live', cooldownbuytokenminutes: 0 },
+      copyConfig: { mode: 'live', repeatBuyCooldownEnabled: false, repeatBuyCooldownTriggerCount: 1 },
       keypair,
       executeSellFn: executeSellSwap,
     });

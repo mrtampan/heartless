@@ -7,7 +7,7 @@ Monitor tracked Solana wallets from `wallets.json` over WebSocket and automatica
 - Real-time on-chain wallet transaction monitoring over WebSocket using balance-delta trade detection (DEX-agnostic).
 - If the primary RPC fails, the tracker switches to the fallback RPC and resubscribes to tracked wallets. It probes the primary HTTP RPC every 30 seconds and switches back after two consecutive successful checks.
 - Automatic copytrade **BUY** when a monitored wallet buys with at least `0.1` SOL (`minTargetBuySol`), subject to `maxPosition`, `minTokenAge`, `maxTokenAge`, `minLiquiditySol`, `minSolToOpen`, and `gasReserve`.
-- Any sell by a monitored wallet triggers a full exit of the bot's open position for that token. Copy-buys for that token pause for 24 hours after the exit by default, including across restarts.
+- Any sell by a monitored wallet triggers a full exit of the bot's open position for that token. By default, two copy-buys for the same token within 24 hours pause further copy-buys for 24 hours from the latest buy, including across restarts.
 - Raw tracker notifications are disabled by default. Telegram sends copytrade **BUY**, **SELL**, and **SKIP** alerts for live-feed signals, plus the **08:10 WIB Morning Report PnL**.
 - Persists transactions, positions, dryrun balance, and pending live-feed SELL signals in `state.json`. Pending sells resume after restart. For live swaps, the signed transaction is saved before broadcast so the tracker can check its signature before retrying.
 - Saves complete token market & on-chain details for every bought token in `lesson.json` for post-trade analysis.
@@ -36,7 +36,9 @@ Set `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` in `.env` (and `PRIVATE_KEY` if 
 - `gasReserve`: SOL reserved for transaction fees
 - `minTargetBuySol`: minimum SOL spent by the monitored wallet to trigger a copy-buy (default `0.1`)
 - `buyAmountSol`: SOL amount per copytrade buy (default `0.1`)
-- `cooldownbuytokenminutes`: minutes before the bot can buy the same token again after a full exit (`1440` = 24 hours, `0` = disabled)
+- `repeatBuyCooldownEnabled` enables the cooldown (default `true`).
+- `repeatBuyCooldownTriggerCount` sets how many successful copy-buys within the cooldown window trigger the pause for the same token and mode (default `2`, minimum `1`).
+- `repeatBuyCooldownHours` sets the counting window and cooldown duration in hours (default `24`, `0` disables the cooldown).
 
 ## Add Tracked Wallets
 
